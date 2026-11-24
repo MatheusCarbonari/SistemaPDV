@@ -438,6 +438,24 @@
   restauração, publicação de aplicativo, rollback ou retorno a `IDLE`. O núcleo
   T55 fecha as conexões e sincroniza fisicamente o temporário validado antes da
   publicação exclusiva; falha no `fsync` impede a publicação.
+- **DEC-066** — O T60-C.3 só avança o mesmo UUID de `BACKUP_VALIDATED` para
+  `MIGRATION_COMPLETED`. A continuação revalida Administrador, mutex, aplicativo
+  encerrado, identidade, diário/manutenção, DACLs, pacote assinado e o backup
+  imutável do T60-C.2 antes de planejar qualquer alteração. Origem, destino e
+  identificadores devem coincidir exatamente entre manifesto e rota T58; rota
+  não vazia exige a homologação do próprio T58. As rotas históricas v0→v10
+  permanecem não autorizadas comercialmente. Origem e destino iguais só
+  concluem quando o manifesto assinado declara explicitamente ausência de
+  migrações. Após eventual commit, outra conexão executa `integrity_check`,
+  `foreign_key_check` e validação estrutural estrita, e a identidade da
+  instalação é revalidada. Tentativa e resultado usam evidências canônicas
+  vinculadas ao backup; qualquer falha ou interrupção termina em manutenção
+  restrita, sem repetição, restauração, rollback automático, limpeza, troca de
+  executável ou retorno a `IDLE`. A inspeção posterior exige a cadeia canônica
+  completa `pacote assinado → tentativa → backup → evidência final → banco` e
+  reautentica assinatura, inventário e compatibilidade do staging. A conclusão
+  sem migração reconhece exclusivamente a política
+  `T60-SEM-MIGRACAO-V1`; outro identificador é recusado mesmo se assinado.
 
 ## Decisões que exigem cuidado
 - O código do produto pode ser alterado somente sem itens na venda em andamento;

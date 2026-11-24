@@ -259,13 +259,13 @@ def planejar_migracao(
     versao_inicial: int,
     *,
     banco_novo: bool,
-    migracoes: tuple[MigracaoVersionada, ...] = MIGRACOES,
+    migracoes: tuple[MigracaoVersionada, ...] | None = None,
 ) -> PlanoMigracao:
     return planejar_rota_migracao(
         versao_inicial,
         schema.VERSAO_ESQUEMA,
         banco_novo=banco_novo,
-        migracoes=migracoes,
+        migracoes=MIGRACOES if migracoes is None else migracoes,
     )
 
 

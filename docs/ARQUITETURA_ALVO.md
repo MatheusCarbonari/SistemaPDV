@@ -822,6 +822,52 @@ Binário Windows empacotado, arquivos de dados fora da instalação; instalador 
   restauração T57. Migração T58, publicação de executável, rollback, recuperação
   e retorno a `IDLE` permanecem fora desta etapa.
 
+## Migração SQLite coordenada — T60-C.3
+
+- A continuação recebe o UUID existente e aceita somente diário e manutenção
+  íntegros em `BACKUP_VALIDATED`. Administrador elevado, mutex exclusivo não
+  abandonado, aplicativo encerrado, identidade comercial e DACLs da operação,
+  staging e backup são comprovados novamente.
+- O pacote em staging passa outra vez por assinatura, inventário, tamanho,
+  SHA-256 e compatibilidade T60-B.4. A evidência T60-C.2 é relida e o SQLite de
+  backup é reaberto em modo somente leitura para validar operação, instalação,
+  pacote/build, versão, tamanho, hash, integridade, chaves estrangeiras e
+  estrutura. Nenhum segundo backup é criado.
+- O destino deve ser o schema suportado pelo motor T58 instalado. A lista
+  ordenada e assinada deve ser exatamente a rota que `inspecionar_migracao()`
+  encontra. Uma rota não vazia só avança quando o próprio T58 a marca
+  implementada, compatível e homologada; por isso as rotas históricas v0→v10
+  continuam bloqueadas comercialmente. Rota vazia exige origem igual ao destino
+  e declaração assinada de ausência de migrações.
+- Antes da chamada com efeitos, uma evidência de tentativa fixa plano, política,
+  homologação e identidade/hash do backup. `executar_migracoes()` recalcula e
+  confere o mesmo plano dentro de `BEGIN IMMEDIATE`, antes do primeiro DDL. O
+  coordenador não interpreta exceção como prova de rollback: depois da chamada,
+  qualquer falha é tratada como possível alteração persistida.
+- A inspeção durável relê `migration-attempt.json` em serialização canônica,
+  reautentica o manifesto e a assinatura no staging e cruza UUID, produto,
+  ambiente, instalação, pacote/build, versões, política, homologação, migrações
+  planejadas/aplicadas e backup com a evidência final. Tentativa ausente,
+  corrompida ou divergente invalida a cadeia mesmo quando o banco final está
+  íntegro. A inspeção não exige conclusão no diário: uma evidência final já
+  publicada pode ser examinada em manutenção restrita após interrupção, sem
+  fabricar `MIGRATION_COMPLETED`.
+- A única política reconhecida para origem e destino no mesmo schema é
+  `T60-SEM-MIGRACAO-V1`, sempre com lista de migrações vazia e referência de
+  homologação válida pelo contrato assinado. Identificador desconhecido não
+  ganha autoridade por estar em um manifesto com assinatura válida.
+- Após a execução, outra conexão URI `mode=ro` exige `PRAGMA integrity_check`
+  igual a `ok`, `foreign_key_check` vazio, versão alvo e estrutura T58 estrita.
+  A identidade comercial é revalidada e o descritor de instalação deve manter
+  tamanho e SHA-256. A evidência final registra somente identidades técnicas,
+  versões, migrações aplicadas, backup vinculado, verificações e instante UTC;
+  não registra dados comerciais.
+- A evidência final é publicada e reaberta antes do evento
+  `MIGRATION_COMPLETED`. Falha ou interrupção tenta registrar etapa e incerteza,
+  transiciona para `RESTRICTED_MAINTENANCE` e preserva banco, backup, staging,
+  diário e arquivos parciais. Não há repetição, restauração, rollback ou limpeza
+  automática, substituição de executável, retenção nem retorno a `IDLE`.
+
 ## Riscos e validações ainda necessários
 - Homologar em VM Windows limpa a instalação e desinstalação reais, ACLs entre
   contas, mutex entre sessões, encerramento abrupto e coexistência entre

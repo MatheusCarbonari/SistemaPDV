@@ -1087,6 +1087,27 @@ Resultados parciais, órfãos ou repetidos mantêm manutenção restrita e não 
 refeitos automaticamente. Migração, restauração, rollback, troca de executável e
 retorno a `IDLE` continuam proibidos.
 
+**Migração SQLite coordenada em revisão (T60-C.3):** uma entrada administrativa
+avança exclusivamente o UUID em `BACKUP_VALIDATED`, revalidando mutex,
+identidade, aplicativo encerrado, diário/manutenção, ACLs, staging assinado e a
+cópia/evidência imutável do T60-C.2. O destino e a lista ordenada de migrações
+vêm do manifesto, mas somente uma rota implementada e homologada pelo T58 pode
+executar; as rotas históricas atuais continuam recusadas para uso comercial.
+Origem igual ao destino admite conclusão sem DDL apenas quando o contrato
+assinado declara ausência de migrações. Após eventual commit, uma conexão
+independente exige integridade, chaves estrangeiras, versão e estrutura estrita,
+e a identidade da instalação deve permanecer inalterada. Tentativa, resultado e
+falha deixam evidência durável vinculada ao backup antes de
+`MIGRATION_COMPLETED`. Incerteza nunca é repetida nem presumida revertida:
+mantém `RESTRICTED_MAINTENANCE`, banco, backup, staging e diário para revisão.
+Na inspeção, a cadeia canônica inclui obrigatoriamente pacote assinado,
+`migration-attempt.json`, backup, evidência final e banco; divergência ou
+ausência da tentativa invalida a evidência final. O caminho sem DDL reconhece
+somente `T60-SEM-MIGRACAO-V1`, não uma política arbitrária apenas por estar
+assinada.
+Publicação de executável, restauração, recuperação automática, retenção e
+retorno a `IDLE` permanecem fora do escopo.
+
 ### T61 — Teste de performance
 **Origem:** backlog original T50.
 **Entrega verificável:** Medições repetidas, limites e gargalos no hardware real.

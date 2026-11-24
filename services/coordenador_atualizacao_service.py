@@ -11,13 +11,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from typing import Callable, Protocol
 from uuid import UUID, uuid4
 
-from database.migracoes import MigracaoError, inspecionar_migracao
+from database.migracoes import (
+    MigracaoError,
+    executar_migracoes,
+    inspecionar_migracao,
+    validar_estrutura_versao,
+)
+from database.schema import VERSAO_ESQUEMA
 from services.contexto_instalacao_service import (
     CONTRATO_MANUTENCAO_VERSAO,
     ContextoInstalacao,
@@ -61,6 +69,14 @@ CONTRATO_EVIDENCIA_BACKUP_VERSAO = 1
 NOME_DIRETORIO_BACKUP_ATUALIZACAO = "backup"
 NOME_BACKUP_ATUALIZACAO = "pre-update.sqlite3"
 NOME_EVIDENCIA_BACKUP = "backup-evidence.json"
+CONTRATO_EVIDENCIA_MIGRACAO_VERSAO = 1
+NOME_DIRETORIO_MIGRACAO = "migration"
+NOME_TENTATIVA_MIGRACAO = "migration-attempt.json"
+NOME_EVIDENCIA_MIGRACAO = "migration-evidence.json"
+NOME_FALHA_MIGRACAO = "migration-failure.json"
+POLITICAS_SEM_MIGRACAO_RECONHECIDAS = frozenset(
+    {"T60-SEM-MIGRACAO-V1"}
+)
 
 _CAMPOS_EVENTO = frozenset(
     {
@@ -116,6 +132,48 @@ _CAMPOS_EVIDENCIA_BACKUP = frozenset(
         "size_bytes",
         "sha256",
         "validated_at_utc",
+    }
+)
+_CAMPOS_EVIDENCIA_MIGRACAO = frozenset(
+    {
+        "contract_version",
+        "operation_id",
+        "product_id",
+        "environment_id",
+        "installation_id",
+        "package_id",
+        "build_id",
+        "application_version_source",
+        "schema_version_source",
+        "schema_version_target",
+        "migration_ids_applied",
+        "backup_evidence_file",
+        "backup_sha256",
+        "backup_size_bytes",
+        "integrity_check",
+        "foreign_key_check",
+        "strict_schema_validated",
+        "installation_identity_preserved",
+        "validated_at_utc",
+    }
+)
+_CAMPOS_TENTATIVA_MIGRACAO = frozenset(
+    {
+        "contract_version",
+        "operation_id",
+        "product_id",
+        "environment_id",
+        "installation_id",
+        "package_id",
+        "build_id",
+        "schema_version_source",
+        "schema_version_target",
+        "migration_ids_planned",
+        "update_policy_id",
+        "homologation_reference",
+        "backup_sha256",
+        "backup_size_bytes",
+        "recorded_at_utc",
     }
 )
 
@@ -210,6 +268,10 @@ class BackupPreAtualizacaoError(CoordenadorAtualizacaoError):
     pass
 
 
+class MigracaoCoordenadaError(CoordenadorAtualizacaoError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class ResultadoPreparacaoAtualizacao:
     operacao_id: str
@@ -237,6 +299,27 @@ class ResultadoBackupPreAtualizacao:
     evidencia: Path
     sha256: str
     tamanho_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenciaMigracaoCoordenada:
+    operacao_id: str
+    instalacao_id: str
+    versao_origem: int
+    versao_destino: int
+    migracoes_aplicadas: tuple[str, ...]
+    backup_sha256: str
+    validada_em_utc: str
+
+
+@dataclass(frozen=True, slots=True)
+class ResultadoMigracaoCoordenada:
+    operacao_id: str
+    estado: EstadoAtualizacao
+    evidencia: Path
+    versao_origem: int
+    versao_destino: int
+    migracoes_aplicadas: tuple[str, ...]
 
 
 @dataclass(slots=True)
@@ -676,6 +759,327 @@ def avancar_backup_pre_atualizacao(
         raise
 
 
+def avancar_migracao_coordenada(
+    operacao_id: str,
+    contexto: ContextoInstalacao,
+    *,
+    verificar_administrador: Callable[[], bool] | None = None,
+    verificar_aplicativo_encerrado: Callable[[], bool] | None = None,
+    backend_mutex: BackendMutex | None = None,
+    agora: Callable[[], datetime] | None = None,
+    verificar_acl_administrativa: Callable[[Path, str], dict] | None = None,
+    ao_avancar: Callable[[str], None] | None = None,
+) -> ResultadoMigracaoCoordenada:
+    """Executa somente a rota T58 autorizada para um UUID com backup validado."""
+    _exigir_administrador(verificar_administrador or _processo_windows_elevado)
+    _validar_uuid(operacao_id)
+    relogio = agora or (lambda: datetime.now(UTC))
+    diario: _DiarioAtualizacao | None = None
+    diretorio_migracao: Path | None = None
+    etapa = "PRE_VALIDATION"
+    banco_pode_ter_mudado = False
+    versao_origem: int | None = None
+    versao_destino: int | None = None
+    migracoes_planejadas: tuple[str, ...] = ()
+
+    try:
+        with adquirir_manutencao_exclusiva(
+            contexto,
+            backend=backend_mutex,
+        ) as exclusividade:
+            if exclusividade.mutex_abandonado:
+                raise ExclusividadeAtualizacaoError(
+                    "A exclusividade anterior terminou de forma inesperada."
+                )
+            validar_identidade_comercial_para_manutencao(contexto)
+            if not manifesto_service.CHAVES_PUBLICAS_COMERCIAIS:
+                raise AncoraConfiancaAusenteError(
+                    "Nenhuma âncora comercial foi autorizada para atualizações."
+                )
+            _exigir_aplicativo_encerrado(
+                verificar_aplicativo_encerrado
+                or _nenhum_sistema_pdv_em_execucao
+            )
+            verificador_acl = (
+                verificar_acl_administrativa
+                or _verificar_acl_administrativa_windows
+            )
+            _, operacoes = _preparar_area_administrativa(
+                contexto,
+                verificador_acl,
+            )
+            diretorio_operacao = _selecionar_operacao_exclusiva(
+                contexto,
+                operacoes,
+                operacao_id,
+                verificador_acl,
+            )
+            contrato = obter_contrato_acl(contexto)
+            eventos = diretorio_operacao / "events"
+            staging = diretorio_operacao / "staging"
+            diretorio_backup = (
+                diretorio_operacao / NOME_DIRETORIO_BACKUP_ATUALIZACAO
+            )
+            for caminho in (
+                diretorio_operacao,
+                eventos,
+                staging,
+            ):
+                _validar_area_sob_raiz(operacoes, caminho)
+                _comprovar_acl_administrativa(
+                    caminho,
+                    contrato.grupo_operadores,
+                    False,
+                    verificador_acl,
+                )
+
+            estado = inspecionar_diario_atualizacao(contexto, operacao_id)
+            if estado["state"] != EstadoAtualizacao.BACKUP_VALIDATED.value:
+                raise MigracaoCoordenadaError(
+                    "A operação não está pronta para a migração coordenada."
+                )
+            diario = _carregar_diario_existente(
+                contexto,
+                diretorio_operacao,
+                estado,
+                relogio,
+            )
+            for caminho in (
+                diretorio_backup,
+                diretorio_backup / NOME_BACKUP_ATUALIZACAO,
+                diretorio_backup / NOME_EVIDENCIA_BACKUP,
+            ):
+                _validar_area_sob_raiz(operacoes, caminho)
+                _comprovar_acl_administrativa(
+                    caminho,
+                    contrato.grupo_operadores,
+                    False,
+                    verificador_acl,
+                )
+            _validar_origem_sqlite_administrativa(contexto)
+            versao_aplicativo, versao_observada = _obter_origem_confiavel(contexto)
+            versao_origem = versao_observada
+            if (
+                versao_aplicativo != diario.versao_aplicativo_origem
+                or versao_origem != diario.versao_schema_origem
+            ):
+                raise MigracaoCoordenadaError(
+                    "A origem mudou desde a validação do backup administrativo."
+                )
+
+            pacote = verificar_pacote_assinado(
+                staging,
+                contexto=contexto,
+                versao_aplicativo_origem=versao_aplicativo,
+                versao_schema_origem=versao_origem,
+            )
+            if (
+                pacote.pacote_id != diario.pacote_id
+                or pacote.build_id != diario.build_id
+            ):
+                raise PacoteAtualizacaoRecusadoError(
+                    "O pacote no staging não corresponde ao diário administrativo."
+                )
+            versao_destino = pacote.versao_schema_destino
+            if versao_destino != VERSAO_ESQUEMA:
+                raise MigracaoCoordenadaError(
+                    "O schema de destino não corresponde ao mecanismo T58 instalado."
+                )
+
+            evidencia_backup = inspecionar_evidencia_backup_pre_atualizacao(
+                contexto,
+                operacao_id,
+            )
+            if evidencia_backup.versao_schema != versao_origem:
+                raise MigracaoCoordenadaError(
+                    "O backup não representa a versão de origem autorizada."
+                )
+
+            plano = inspecionar_migracao(contexto.caminhos.banco)
+            migracoes_planejadas = tuple(
+                item.identificador for item in plano.migracoes
+            )
+            _validar_plano_migracao_assinado(
+                plano,
+                pacote,
+                versao_origem,
+                versao_destino,
+            )
+            identidade_antes = _resumir_identidade_instalacao(contexto)
+
+            diretorio_migracao = diretorio_operacao / NOME_DIRETORIO_MIGRACAO
+            if diretorio_migracao.exists() or diretorio_migracao.is_symlink():
+                raise MigracaoCoordenadaError(
+                    "Já existe resultado ou tentativa de migração nesta operação."
+                )
+            diretorio_migracao.mkdir(exist_ok=False)
+            _validar_area_sob_raiz(diretorio_operacao, diretorio_migracao)
+            _comprovar_acl_administrativa(
+                diretorio_migracao,
+                contrato.grupo_operadores,
+                False,
+                verificador_acl,
+            )
+            _publicar_tentativa_migracao(
+                diario,
+                diretorio_migracao,
+                versao_origem,
+                versao_destino,
+                migracoes_planejadas,
+                evidencia_backup,
+                pacote,
+            )
+            etapa = "ATTEMPT_RECORDED"
+            _notificar_etapa_migracao(ao_avancar, etapa)
+
+            migracoes_aplicadas: tuple[str, ...] = ()
+            if migracoes_planejadas:
+                _validar_origem_sqlite_administrativa(contexto)
+
+                def validar_plano_transacional(plano_transacional) -> None:
+                    _validar_plano_migracao_assinado(
+                        plano_transacional,
+                        pacote,
+                        versao_origem,
+                        versao_destino,
+                    )
+                    if tuple(
+                        item.identificador
+                        for item in plano_transacional.migracoes
+                    ) != migracoes_planejadas:
+                        raise MigracaoCoordenadaError(
+                            "O plano T58 mudou antes da primeira alteração."
+                        )
+
+                etapa = "BEFORE_MIGRATION"
+                _notificar_etapa_migracao(ao_avancar, etapa)
+                banco_pode_ter_mudado = True
+                resultado = executar_migracoes(
+                    contexto.caminhos.banco,
+                    antes_de_migrar=validar_plano_transacional,
+                    validar_estrutura_estrita=True,
+                )
+                migracoes_aplicadas = resultado.migracoes_realizadas
+                if (
+                    resultado.versao_inicial != versao_origem
+                    or resultado.versao_final != versao_destino
+                    or migracoes_aplicadas != migracoes_planejadas
+                    or not resultado.proxima_etapa_atualizacao_autorizada
+                ):
+                    raise MigracaoCoordenadaError(
+                        "O resultado T58 diverge do plano autorizado."
+                    )
+                etapa = "MIGRATION_EXECUTED"
+                _notificar_etapa_migracao(ao_avancar, etapa)
+            else:
+                etapa = "NO_MIGRATION_AUTHORIZED"
+                _notificar_etapa_migracao(ao_avancar, etapa)
+
+            verificacoes = _validar_banco_pos_migracao(
+                contexto.caminhos.banco,
+                versao_destino,
+            )
+            validar_identidade_comercial_para_manutencao(contexto)
+            if _resumir_identidade_instalacao(contexto) != identidade_antes:
+                raise MigracaoCoordenadaError(
+                    "A identidade da instalação mudou durante a migração."
+                )
+            etapa = "POST_VALIDATION_COMPLETED"
+            _notificar_etapa_migracao(ao_avancar, etapa)
+
+            caminho_evidencia = _publicar_evidencia_migracao(
+                diario,
+                diretorio_migracao,
+                versao_origem,
+                versao_destino,
+                migracoes_aplicadas,
+                evidencia_backup,
+                verificacoes,
+            )
+            etapa = "EVIDENCE_PUBLISHED"
+            _notificar_etapa_migracao(ao_avancar, etapa)
+            inspecionar_evidencia_migracao_coordenada(contexto, operacao_id)
+            _transicionar(
+                diario,
+                EstadoAtualizacao.MIGRATION_COMPLETED,
+                "SQLITE_MIGRATION_AND_POST_VALIDATION_COMPLETED",
+            )
+            _publicar_estado_manutencao(
+                contexto,
+                EstadoAtualizacao.MIGRATION_COMPLETED.value,
+                operacao_id,
+                EstadoAtualizacao.MIGRATION_COMPLETED,
+            )
+            etapa = "MIGRATION_COMPLETED"
+            _notificar_etapa_migracao(ao_avancar, etapa)
+            inspecionar_diario_atualizacao(contexto, operacao_id)
+            return ResultadoMigracaoCoordenada(
+                operacao_id=operacao_id,
+                estado=EstadoAtualizacao.MIGRATION_COMPLETED,
+                evidencia=caminho_evidencia,
+                versao_origem=versao_origem,
+                versao_destino=versao_destino,
+                migracoes_aplicadas=migracoes_aplicadas,
+            )
+    except BaseException as erro:
+        if diretorio_migracao is not None:
+            try:
+                _registrar_falha_migracao(
+                    diretorio_migracao,
+                    operacao_id,
+                    contexto,
+                    relogio,
+                    etapa,
+                    type(erro).__name__,
+                    banco_pode_ter_mudado,
+                    versao_origem,
+                    versao_destino,
+                    migracoes_planejadas,
+                )
+            except Exception:
+                pass
+        if diario is not None and (
+            diario.estado is not EstadoAtualizacao.RESTRICTED_MAINTENANCE
+        ):
+            try:
+                _transicionar(
+                    diario,
+                    EstadoAtualizacao.RESTRICTED_MAINTENANCE,
+                    "COORDINATED_MIGRATION_FAILED",
+                    codigo_erro=type(erro).__name__,
+                )
+            except Exception:
+                pass
+            try:
+                _publicar_estado_manutencao(
+                    contexto,
+                    STATUS_MANUTENCAO_RESTRITA,
+                    operacao_id,
+                    EstadoAtualizacao.RESTRICTED_MAINTENANCE,
+                )
+            except Exception:
+                pass
+        if isinstance(erro, CoordenadorAtualizacaoError):
+            raise
+        if isinstance(erro, ManifestoPacoteError):
+            raise PacoteAtualizacaoRecusadoError(
+                "O pacote em staging deixou de atender ao contrato comercial."
+            ) from erro
+        if isinstance(erro, MigracaoError):
+            raise MigracaoCoordenadaError(
+                "A migração T58 falhou e a instalação permanece restrita."
+            ) from erro
+        if isinstance(erro, (InstanciaUnicaError, ContextoInstalacaoError)):
+            raise ExclusividadeAtualizacaoError(
+                "A instalação não está disponível para a migração administrativa."
+            ) from erro
+        if isinstance(erro, Exception):
+            raise MigracaoCoordenadaError(
+                "A migração falhou e a instalação permanece restrita."
+            ) from erro
+        raise
+
+
 def inspecionar_diario_atualizacao(
     contexto: ContextoInstalacao,
     operacao_id: str,
@@ -913,6 +1317,458 @@ def inspecionar_evidencia_backup_pre_atualizacao(
         sha256=resumo,
         versao_schema=documento["schema_version_source"],
     )
+
+
+def inspecionar_evidencia_migracao_coordenada(
+    contexto: ContextoInstalacao,
+    operacao_id: str,
+) -> EvidenciaMigracaoCoordenada:
+    """Revalida a evidência e o banco final sem confiar na execução anterior."""
+    _validar_uuid(operacao_id)
+    diretorio_operacao = (
+        _raiz_coordenador(contexto) / "operations" / operacao_id
+    )
+    diretorio = diretorio_operacao / NOME_DIRETORIO_MIGRACAO
+    try:
+        _validar_area_sob_raiz(contexto.caminhos.administrativo, diretorio)
+    except StagingAtualizacaoError as erro:
+        raise MigracaoCoordenadaError(
+            "A evidência de migração foi redirecionada."
+        ) from erro
+    documento = _ler_json_canonico_protegido(
+        diretorio / NOME_EVIDENCIA_MIGRACAO
+    )
+    try:
+        tentativa = _ler_json_canonico_protegido(
+            diretorio / NOME_TENTATIVA_MIGRACAO
+        )
+    except DiarioAtualizacaoError as erro:
+        raise MigracaoCoordenadaError(
+            "A tentativa documentada da migração está ausente ou corrompida."
+        ) from erro
+    if (
+        frozenset(documento) != _CAMPOS_EVIDENCIA_MIGRACAO
+        or documento.get("contract_version")
+        != CONTRATO_EVIDENCIA_MIGRACAO_VERSAO
+        or documento.get("operation_id") != operacao_id
+        or documento.get("product_id") != contexto.produto_id
+        or documento.get("environment_id") != contexto.ambiente_id
+        or documento.get("installation_id") != contexto.instalacao_id
+        or documento.get("backup_evidence_file")
+        != f"{NOME_DIRETORIO_BACKUP_ATUALIZACAO}/{NOME_EVIDENCIA_BACKUP}"
+        or not _sha256_valido(documento.get("backup_sha256"))
+        or isinstance(documento.get("backup_size_bytes"), bool)
+        or not isinstance(documento.get("backup_size_bytes"), int)
+        or documento["backup_size_bytes"] <= 0
+        or any(
+            isinstance(documento.get(campo), bool)
+            or not isinstance(documento.get(campo), int)
+            or documento[campo] < 0
+            for campo in ("schema_version_source", "schema_version_target")
+        )
+        or not isinstance(documento.get("migration_ids_applied"), list)
+        or any(
+            not isinstance(item, str) or not item
+            for item in documento.get("migration_ids_applied", ())
+        )
+        or len(set(documento.get("migration_ids_applied", ())))
+        != len(documento.get("migration_ids_applied", ()))
+        or documento.get("integrity_check") != "ok"
+        or documento.get("foreign_key_check") != "ok"
+        or documento.get("strict_schema_validated") is not True
+        or documento.get("installation_identity_preserved") is not True
+        or not all(
+            isinstance(documento.get(campo), str) and documento[campo]
+            for campo in (
+                "package_id",
+                "build_id",
+                "application_version_source",
+                "validated_at_utc",
+            )
+        )
+    ):
+        raise MigracaoCoordenadaError(
+            "A evidência de migração é estruturalmente inválida."
+        )
+    if (
+        frozenset(tentativa) != _CAMPOS_TENTATIVA_MIGRACAO
+        or tentativa.get("contract_version")
+        != CONTRATO_EVIDENCIA_MIGRACAO_VERSAO
+        or tentativa.get("operation_id") != operacao_id
+        or tentativa.get("product_id") != contexto.produto_id
+        or tentativa.get("environment_id") != contexto.ambiente_id
+        or tentativa.get("installation_id") != contexto.instalacao_id
+        or not _sha256_valido(tentativa.get("backup_sha256"))
+        or isinstance(tentativa.get("backup_size_bytes"), bool)
+        or not isinstance(tentativa.get("backup_size_bytes"), int)
+        or tentativa["backup_size_bytes"] <= 0
+        or any(
+            isinstance(tentativa.get(campo), bool)
+            or not isinstance(tentativa.get(campo), int)
+            or tentativa[campo] < 0
+            for campo in ("schema_version_source", "schema_version_target")
+        )
+        or not isinstance(tentativa.get("migration_ids_planned"), list)
+        or any(
+            not isinstance(item, str) or not item
+            for item in tentativa.get("migration_ids_planned", ())
+        )
+        or len(set(tentativa.get("migration_ids_planned", ())))
+        != len(tentativa.get("migration_ids_planned", ()))
+        or not all(
+            isinstance(tentativa.get(campo), str) and tentativa[campo]
+            for campo in (
+                "package_id",
+                "build_id",
+                "update_policy_id",
+                "homologation_reference",
+                "recorded_at_utc",
+            )
+        )
+    ):
+        raise MigracaoCoordenadaError(
+            "A tentativa documentada da migração é estruturalmente inválida."
+        )
+    _validar_instante_utc(
+        documento["validated_at_utc"],
+        MigracaoCoordenadaError,
+        "A evidência de migração possui data inválida.",
+    )
+    _validar_instante_utc(
+        tentativa["recorded_at_utc"],
+        MigracaoCoordenadaError,
+        "A tentativa documentada da migração possui data inválida.",
+    )
+    estado = inspecionar_diario_atualizacao(contexto, operacao_id)
+    if any(
+        documento[campo] != estado[campo]
+        for campo in (
+            "package_id",
+            "build_id",
+            "application_version_source",
+            "schema_version_source",
+        )
+    ):
+        raise MigracaoCoordenadaError(
+            "A evidência de migração diverge do diário administrativo."
+        )
+    if (
+        any(
+            tentativa[campo] != documento[campo]
+            for campo in (
+                "operation_id",
+                "product_id",
+                "environment_id",
+                "installation_id",
+                "package_id",
+                "build_id",
+                "schema_version_source",
+                "schema_version_target",
+                "backup_sha256",
+                "backup_size_bytes",
+            )
+        )
+        or tentativa["migration_ids_planned"]
+        != documento["migration_ids_applied"]
+    ):
+        raise MigracaoCoordenadaError(
+            "A tentativa documentada diverge da evidência final da migração."
+        )
+    try:
+        pacote = verificar_pacote_assinado(
+            diretorio_operacao / "staging",
+            contexto=contexto,
+            versao_aplicativo_origem=documento["application_version_source"],
+            versao_schema_origem=documento["schema_version_source"],
+        )
+    except ManifestoPacoteError as erro:
+        raise MigracaoCoordenadaError(
+            "O pacote vinculado à evidência não pôde ser autenticado novamente."
+        ) from erro
+    if (
+        pacote.pacote_id != documento["package_id"]
+        or pacote.build_id != documento["build_id"]
+        or pacote.versao_schema_destino != documento["schema_version_target"]
+        or pacote.politica_atualizacao_id != tentativa["update_policy_id"]
+        or pacote.referencia_homologacao
+        != tentativa["homologation_reference"]
+        or pacote.identificadores_migracao
+        != tuple(tentativa["migration_ids_planned"])
+        or pacote.migracoes_schema_presentes
+        != bool(tentativa["migration_ids_planned"])
+    ):
+        raise MigracaoCoordenadaError(
+            "A tentativa documentada diverge do pacote assinado."
+        )
+    backup = inspecionar_evidencia_backup_pre_atualizacao(contexto, operacao_id)
+    if (
+        documento["backup_sha256"] != backup.sha256
+        or documento["backup_size_bytes"] != backup.tamanho_bytes
+        or tentativa["backup_sha256"] != backup.sha256
+        or tentativa["backup_size_bytes"] != backup.tamanho_bytes
+    ):
+        raise MigracaoCoordenadaError(
+            "A evidência de migração diverge do backup obrigatório."
+        )
+    _validar_banco_pos_migracao(
+        contexto.caminhos.banco,
+        documento["schema_version_target"],
+    )
+    validar_identidade_comercial_para_manutencao(contexto)
+    return EvidenciaMigracaoCoordenada(
+        operacao_id=operacao_id,
+        instalacao_id=contexto.instalacao_id,
+        versao_origem=documento["schema_version_source"],
+        versao_destino=documento["schema_version_target"],
+        migracoes_aplicadas=tuple(documento["migration_ids_applied"]),
+        backup_sha256=documento["backup_sha256"],
+        validada_em_utc=documento["validated_at_utc"],
+    )
+
+
+def _validar_plano_migracao_assinado(
+    plano,
+    pacote: ResultadoVerificacaoPacote,
+    versao_origem: int,
+    versao_destino: int,
+) -> None:
+    if (
+        plano.banco_novo
+        or plano.versao_inicial != versao_origem
+        or plano.versao_alvo != versao_destino
+    ):
+        raise MigracaoCoordenadaError(
+            "O plano T58 diverge das versões assinadas."
+        )
+    identificadores = tuple(item.identificador for item in plano.migracoes)
+    if not identificadores:
+        if (
+            versao_origem != versao_destino
+            or pacote.migracoes_schema_presentes
+            or pacote.identificadores_migracao
+            or pacote.politica_atualizacao_id
+            not in POLITICAS_SEM_MIGRACAO_RECONHECIDAS
+            or pacote.compatibilidade_declarada is not True
+            or not pacote.referencia_homologacao
+        ):
+            raise MigracaoCoordenadaError(
+                "O caminho sem migração não foi autorizado explicitamente."
+            )
+        return
+    if (
+        versao_origem >= versao_destino
+        or not pacote.migracoes_schema_presentes
+        or pacote.identificadores_migracao != identificadores
+        or not plano.proxima_etapa_atualizacao_autorizada
+    ):
+        raise MigracaoCoordenadaError(
+            "A rota de migração não está implementada e homologada no T58."
+        )
+
+
+def _validar_banco_pos_migracao(caminho: Path, versao_destino: int) -> dict:
+    conexao = None
+    try:
+        estado = os.lstat(caminho)
+        atributos = getattr(estado, "st_file_attributes", 0)
+        if (
+            not stat.S_ISREG(estado.st_mode)
+            or estado.st_nlink != 1
+            or bool(
+                atributos & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            )
+        ):
+            raise OSError
+        uri = caminho.resolve(strict=True).as_posix()
+        conexao = sqlite3.connect(f"file:{uri}?mode=ro", uri=True)
+        conexao.execute("PRAGMA query_only = ON")
+        integridade = tuple(
+            linha[0]
+            for linha in conexao.execute("PRAGMA integrity_check").fetchall()
+        )
+        if integridade != ("ok",):
+            raise MigracaoCoordenadaError(
+                "A integridade do banco final não foi comprovada."
+            )
+        if conexao.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise MigracaoCoordenadaError(
+                "O banco final possui relacionamentos inválidos."
+            )
+        versao = int(conexao.execute("PRAGMA user_version").fetchone()[0])
+        if versao != versao_destino:
+            raise MigracaoCoordenadaError(
+                "A versão final diverge do destino assinado."
+            )
+        validar_estrutura_versao(conexao, versao_destino, estrita=True)
+    except MigracaoCoordenadaError:
+        raise
+    except (OSError, sqlite3.DatabaseError, MigracaoError) as erro:
+        raise MigracaoCoordenadaError(
+            "O banco final não pôde ser validado independentemente."
+        ) from erro
+    finally:
+        if conexao is not None:
+            conexao.close()
+    return {
+        "integrity_check": "ok",
+        "foreign_key_check": "ok",
+        "strict_schema_validated": True,
+    }
+
+
+def _resumir_identidade_instalacao(
+    contexto: ContextoInstalacao,
+) -> tuple[int, str]:
+    caminho = contexto.caminhos.descritor_identidade
+    try:
+        estado = os.lstat(caminho)
+        atributos = getattr(estado, "st_file_attributes", 0)
+        if (
+            not stat.S_ISREG(estado.st_mode)
+            or estado.st_nlink != 1
+            or estado.st_size <= 0
+            or bool(
+                atributos & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            )
+        ):
+            raise OSError
+        resumo = hashlib.sha256(caminho.read_bytes()).hexdigest()
+    except OSError as erro:
+        raise MigracaoCoordenadaError(
+            "A identidade da instalação não pôde ser preservada."
+        ) from erro
+    return estado.st_size, resumo
+
+
+def _publicar_tentativa_migracao(
+    diario: _DiarioAtualizacao,
+    diretorio: Path,
+    versao_origem: int,
+    versao_destino: int,
+    migracoes: tuple[str, ...],
+    backup: EvidenciaBackupPreAtualizacao,
+    pacote: ResultadoVerificacaoPacote,
+) -> Path:
+    instante = _instante_utc(diario.agora(), MigracaoCoordenadaError)
+    documento = {
+        "contract_version": CONTRATO_EVIDENCIA_MIGRACAO_VERSAO,
+        "operation_id": diario.operacao_id,
+        "product_id": diario.contexto.produto_id,
+        "environment_id": diario.contexto.ambiente_id,
+        "installation_id": diario.contexto.instalacao_id,
+        "package_id": diario.pacote_id,
+        "build_id": diario.build_id,
+        "schema_version_source": versao_origem,
+        "schema_version_target": versao_destino,
+        "migration_ids_planned": list(migracoes),
+        "update_policy_id": pacote.politica_atualizacao_id,
+        "homologation_reference": pacote.referencia_homologacao,
+        "backup_sha256": backup.sha256,
+        "backup_size_bytes": backup.tamanho_bytes,
+        "recorded_at_utc": instante,
+    }
+    caminho = diretorio / NOME_TENTATIVA_MIGRACAO
+    _publicar_bytes_novo(caminho, serializar_json_canonico(documento) + b"\n")
+    return caminho
+
+
+def _publicar_evidencia_migracao(
+    diario: _DiarioAtualizacao,
+    diretorio: Path,
+    versao_origem: int,
+    versao_destino: int,
+    migracoes: tuple[str, ...],
+    backup: EvidenciaBackupPreAtualizacao,
+    verificacoes: dict,
+) -> Path:
+    documento = {
+        "contract_version": CONTRATO_EVIDENCIA_MIGRACAO_VERSAO,
+        "operation_id": diario.operacao_id,
+        "product_id": diario.contexto.produto_id,
+        "environment_id": diario.contexto.ambiente_id,
+        "installation_id": diario.contexto.instalacao_id,
+        "package_id": diario.pacote_id,
+        "build_id": diario.build_id,
+        "application_version_source": diario.versao_aplicativo_origem,
+        "schema_version_source": versao_origem,
+        "schema_version_target": versao_destino,
+        "migration_ids_applied": list(migracoes),
+        "backup_evidence_file": (
+            f"{NOME_DIRETORIO_BACKUP_ATUALIZACAO}/{NOME_EVIDENCIA_BACKUP}"
+        ),
+        "backup_sha256": backup.sha256,
+        "backup_size_bytes": backup.tamanho_bytes,
+        "integrity_check": verificacoes["integrity_check"],
+        "foreign_key_check": verificacoes["foreign_key_check"],
+        "strict_schema_validated": verificacoes["strict_schema_validated"],
+        "installation_identity_preserved": True,
+        "validated_at_utc": _instante_utc(
+            diario.agora(),
+            MigracaoCoordenadaError,
+        ),
+    }
+    caminho = diretorio / NOME_EVIDENCIA_MIGRACAO
+    _publicar_bytes_novo(caminho, serializar_json_canonico(documento) + b"\n")
+    return caminho
+
+
+def _registrar_falha_migracao(
+    diretorio: Path,
+    operacao_id: str,
+    contexto: ContextoInstalacao,
+    agora: Callable[[], datetime],
+    etapa: str,
+    codigo_erro: str,
+    banco_pode_ter_mudado: bool,
+    versao_origem: int | None,
+    versao_destino: int | None,
+    migracoes: tuple[str, ...],
+) -> None:
+    documento = {
+        "contract_version": CONTRATO_EVIDENCIA_MIGRACAO_VERSAO,
+        "operation_id": operacao_id,
+        "product_id": contexto.produto_id,
+        "environment_id": contexto.ambiente_id,
+        "installation_id": contexto.instalacao_id,
+        "stage": etapa,
+        "error_code": codigo_erro[:120],
+        "database_may_have_changed": banco_pode_ter_mudado,
+        "schema_version_source": versao_origem,
+        "schema_version_target": versao_destino,
+        "migration_ids_planned": list(migracoes),
+        "recorded_at_utc": _instante_utc(agora(), MigracaoCoordenadaError),
+    }
+    _publicar_bytes_novo(
+        diretorio / NOME_FALHA_MIGRACAO,
+        serializar_json_canonico(documento) + b"\n",
+    )
+
+
+def _instante_utc(instante: datetime, erro_tipo: type[Exception]) -> str:
+    if instante.tzinfo is None:
+        raise erro_tipo("O relógio administrativo deve informar UTC.")
+    return instante.astimezone(UTC).isoformat()
+
+
+def _validar_instante_utc(
+    valor: object,
+    erro_tipo: type[Exception],
+    mensagem: str,
+) -> None:
+    try:
+        instante = datetime.fromisoformat(valor)
+    except (TypeError, ValueError) as erro:
+        raise erro_tipo(mensagem) from erro
+    if instante.tzinfo is None or instante.utcoffset() != datetime.now(UTC).utcoffset():
+        raise erro_tipo(mensagem)
+
+
+def _notificar_etapa_migracao(
+    callback: Callable[[str], None] | None,
+    etapa: str,
+) -> None:
+    if callback is not None:
+        callback(etapa)
 
 
 def _selecionar_operacao_exclusiva(
@@ -1740,7 +2596,14 @@ def _substituir_json(caminho: Path, documento: dict) -> None:
             arquivo.write(conteudo)
             arquivo.flush()
             os.fsync(arquivo.fileno())
-        os.replace(temporario, caminho)
+        for tentativa in range(3):
+            try:
+                os.replace(temporario, caminho)
+                break
+            except PermissionError:
+                if tentativa == 2 or sys.platform != "win32":
+                    raise
+                time.sleep(0.01 * (tentativa + 1))
     except OSError as erro:
         raise DiarioAtualizacaoError(
             "O estado administrativo não pôde ser publicado."

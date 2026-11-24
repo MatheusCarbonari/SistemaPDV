@@ -122,6 +122,10 @@ class ResultadoVerificacaoPacote:
     versao_aplicativo_destino: str
     build_id: str
     chave_id: str
+    versao_schema_destino: int
+    politica_atualizacao_id: str
+    referencia_homologacao: str
+    identificadores_migracao: tuple[str, ...]
     migracoes_schema_presentes: bool
     integridade_comprovada: bool
     compatibilidade_declarada: bool
@@ -339,6 +343,12 @@ def verificar_pacote_assinado(
         versao_aplicativo_destino=manifesto["application"]["version"],
         build_id=manifesto["application"]["build_id"],
         chave_id=chave_id,
+        versao_schema_destino=compatibilidade["required_schema_version"],
+        politica_atualizacao_id=compatibilidade["update_policy_id"],
+        referencia_homologacao=declaracao["homologation_reference"],
+        identificadores_migracao=tuple(
+            compatibilidade["schema_migrations"]["identifiers"]
+        ),
         migracoes_schema_presentes=compatibilidade["schema_migrations"]["present"],
         integridade_comprovada=True,
         compatibilidade_declarada=declaracao["declared"],

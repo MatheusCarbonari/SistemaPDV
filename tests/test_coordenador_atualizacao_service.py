@@ -12,6 +12,12 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 
 from database.schema import VERSAO_ESQUEMA, criar_tabelas
+import database.migracoes as migracoes_service
+from database.migracoes import (
+    DeclaracaoCompatibilidade,
+    HomologacaoCompatibilidade,
+    MigracaoVersionada,
+)
 from services.contexto_instalacao_service import (
     AMBIENTE_HOMOLOGACAO_ID,
     AMBIENTE_PRODUCAO_ID,
@@ -24,14 +30,18 @@ import services.coordenador_atualizacao_service as coordenador
 from services.coordenador_atualizacao_service import (
     AncoraConfiancaAusenteError,
     BackupPreAtualizacaoError,
+    CoordenadorAtualizacaoError,
     DiarioAtualizacaoError,
     EstadoAtualizacao,
     ExclusividadeAtualizacaoError,
+    MigracaoCoordenadaError,
     PacoteAtualizacaoRecusadoError,
     StagingAtualizacaoError,
     TRANSICOES_ATUALIZACAO,
     avancar_backup_pre_atualizacao,
+    avancar_migracao_coordenada,
     inspecionar_evidencia_backup_pre_atualizacao,
+    inspecionar_evidencia_migracao_coordenada,
     inspecionar_diario_atualizacao,
     preparar_atualizacao_comercial,
 )
@@ -183,6 +193,10 @@ def _criar_pacote(
     tmp_path: Path,
     *,
     ambiente="PRODUCAO",
+    versao_origem=VERSAO_ESQUEMA,
+    versao_destino=VERSAO_ESQUEMA,
+    migracoes=(),
+    politica_atualizacao="T60-SEM-MIGRACAO-V1",
 ) -> tuple[Path, bytes]:
     raiz = tmp_path / "entrada-externa" / str(uuid4())
     aplicacao = raiz / "Sistema-PDV"
@@ -210,11 +224,12 @@ def _criar_pacote(
         versao_aplicativo=VERSAO_APP,
         build_id=BUILD_ID,
         commit_git="0123456789abcdef0123456789abcdef01234567",
-        origens_permitidas=(OrigemCompativel(VERSAO_APP, VERSAO_ESQUEMA),),
-        versao_schema_exigida=VERSAO_ESQUEMA,
-        politica_atualizacao_id="T60-SEM-MIGRACAO-V1",
+        origens_permitidas=(OrigemCompativel(VERSAO_APP, versao_origem),),
+        versao_schema_exigida=versao_destino,
+        politica_atualizacao_id=politica_atualizacao,
         compatibilidade_anterior_declarada=True,
         referencia_homologacao="HOMOLOG-T60-C1-TESTE",
+        migracoes_schema=migracoes,
     )
     gravar_manifesto(raiz, manifesto)
     privada, publica = gerar_chave_efemera_para_testes()
@@ -264,6 +279,24 @@ def _avancar_backup(
     )
 
 
+def _avancar_migracao(
+    operacao_id,
+    contexto,
+    *,
+    backend=None,
+    gancho=None,
+):
+    return avancar_migracao_coordenada(
+        operacao_id,
+        contexto,
+        verificar_administrador=lambda: True,
+        verificar_aplicativo_encerrado=lambda: True,
+        backend_mutex=backend or BackendMutexMemoria(),
+        verificar_acl_administrativa=_acl_valida,
+        ao_avancar=gancho,
+    )
+
+
 def _estado_manutencao(contexto):
     return json.loads(
         contexto.caminhos.estado_manutencao.read_text(encoding="utf-8")
@@ -284,6 +317,70 @@ def _preparar_operacao_backup(tmp_path, monkeypatch):
     )
     preparacao = _executar(pacote, contexto)
     return contexto, pacote, preparacao
+
+
+def _substituir_por_fixture_historica(contexto, versao):
+    contexto.caminhos.banco.unlink()
+    conexao = sqlite3.connect(contexto.caminhos.banco)
+    try:
+        for migracao in migracoes_service.MIGRACOES:
+            if migracao.destino > versao:
+                break
+            migracao.aplicar(conexao)
+            conexao.execute(f"PRAGMA user_version = {migracao.destino}")
+        conexao.commit()
+    finally:
+        conexao.close()
+
+
+def _homologar_migracao_historica(monkeypatch, versao_origem=9):
+    homologadas = []
+    for item in migracoes_service.MIGRACOES:
+        if item.origem < versao_origem:
+            homologadas.append(item)
+            continue
+        homologadas.append(
+            MigracaoVersionada(
+                item.origem,
+                item.destino,
+                item.identificador,
+                item.aplicar,
+                False,
+                DeclaracaoCompatibilidade.COMPATIVEL,
+                HomologacaoCompatibilidade(VERSAO_APP, "HOMOLOG-T60-C3-TESTE"),
+            )
+        )
+    monkeypatch.setattr(migracoes_service, "MIGRACOES", tuple(homologadas))
+    return tuple(homologadas)
+
+
+def _preparar_operacao_migracao(
+    tmp_path,
+    monkeypatch,
+    *,
+    versao_origem=VERSAO_ESQUEMA,
+    versao_destino=VERSAO_ESQUEMA,
+    migracoes=(),
+    politica_atualizacao="T60-SEM-MIGRACAO-V1",
+):
+    contexto = _criar_contexto(tmp_path)
+    if versao_origem != VERSAO_ESQUEMA:
+        _substituir_por_fixture_historica(contexto, versao_origem)
+    pacote, publica = _criar_pacote(
+        tmp_path,
+        versao_origem=versao_origem,
+        versao_destino=versao_destino,
+        migracoes=migracoes,
+        politica_atualizacao=politica_atualizacao,
+    )
+    monkeypatch.setattr(
+        manifesto_service,
+        "CHAVES_PUBLICAS_COMERCIAIS",
+        {CHAVE_ID: publica},
+    )
+    preparacao = _executar(pacote, contexto)
+    backup = _avancar_backup(preparacao.operacao_id, contexto)
+    return contexto, pacote, preparacao, backup
 
 
 def _reescrever_diario(resultado, contexto, alterar):
@@ -1591,3 +1688,559 @@ def test_modelo_declara_etapas_futuras_sem_libera_las() -> None:
         EstadoAtualizacao.RESTRICTED_MAINTENANCE,
     }
     assert not TRANSICOES_ATUALIZACAO[EstadoAtualizacao.COMPLETED]
+
+
+def test_publicacao_estado_repete_somente_permissionerror_transitorio_windows(
+    tmp_path,
+    monkeypatch,
+):
+    destino = tmp_path / "state.json"
+    destino.write_text('{"anterior":true}\n', encoding="utf-8")
+    substituir_original = os.replace
+    chamadas = 0
+
+    def substituir_com_falha_transitoria(origem, alvo):
+        nonlocal chamadas
+        chamadas += 1
+        if chamadas == 1:
+            raise PermissionError("compartilhamento transitorio")
+        substituir_original(origem, alvo)
+
+    monkeypatch.setattr(coordenador.os, "replace", substituir_com_falha_transitoria)
+    monkeypatch.setattr(coordenador.sys, "platform", "win32")
+
+    coordenador._substituir_json(destino, {"atual": True})
+
+    assert chamadas == 2
+    assert json.loads(destino.read_text(encoding="utf-8")) == {"atual": True}
+
+
+def test_migracao_coordenada_sem_ddl_exige_autorizacao_e_publica_evidencia(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, backup = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+    banco_antes = _hash(contexto.caminhos.banco)
+
+    resultado = _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert resultado.estado is EstadoAtualizacao.MIGRATION_COMPLETED
+    assert resultado.versao_origem == resultado.versao_destino == VERSAO_ESQUEMA
+    assert resultado.migracoes_aplicadas == ()
+    assert _hash(contexto.caminhos.banco) == banco_antes
+    assert _hash(backup.backup) == backup.sha256
+    evidencia = inspecionar_evidencia_migracao_coordenada(
+        contexto,
+        preparacao.operacao_id,
+    )
+    assert evidencia.migracoes_aplicadas == ()
+    assert evidencia.backup_sha256 == backup.sha256
+    assert _estado_manutencao(contexto)["status"] == "MIGRATION_COMPLETED"
+
+
+def test_noop_recusa_politica_assinada_mas_desconhecida(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+        politica_atualizacao="T60-SEM-MIGRACAO-DESCONHECIDA",
+    )
+
+    with pytest.raises(MigracaoCoordenadaError, match="explicitamente"):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+    assert not (preparacao.diario.parent / "migration").exists()
+
+
+def test_inspecao_recusa_tentativa_ausente_com_banco_final_valido(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+    resultado = _avancar_migracao(preparacao.operacao_id, contexto)
+    tentativa = resultado.evidencia.parent / "migration-attempt.json"
+    tentativa.unlink()
+
+    with pytest.raises(MigracaoCoordenadaError, match="tentativa documentada"):
+        inspecionar_evidencia_migracao_coordenada(
+            contexto,
+            preparacao.operacao_id,
+        )
+
+    with sqlite3.connect(contexto.caminhos.banco) as conexao:
+        assert conexao.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert resultado.evidencia.is_file()
+
+
+@pytest.mark.parametrize(
+    "alterar",
+    [
+        lambda documento: documento.update({"package_id": "pacote-divergente"}),
+        lambda documento: documento.update({"schema_version_target": 9}),
+        lambda documento: documento.update({"backup_sha256": "0" * 64}),
+        lambda documento: documento.update(
+            {"update_policy_id": "T60-SEM-MIGRACAO-DESCONHECIDA"}
+        ),
+        lambda documento: documento.update(
+            {"homologation_reference": "HOMOLOG-DIVERGENTE"}
+        ),
+        lambda documento: documento.update(
+            {"migration_ids_planned": ["migracao-inventada"]}
+        ),
+    ],
+)
+def test_inspecao_recusa_tentativa_adulterada_com_banco_final_valido(
+    tmp_path,
+    monkeypatch,
+    alterar,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+    resultado = _avancar_migracao(preparacao.operacao_id, contexto)
+    tentativa = resultado.evidencia.parent / "migration-attempt.json"
+    documento = json.loads(tentativa.read_text(encoding="utf-8"))
+    alterar(documento)
+    tentativa.write_bytes(serializar_json_canonico(documento) + b"\n")
+
+    with pytest.raises(MigracaoCoordenadaError, match="tentativa documentada"):
+        inspecionar_evidencia_migracao_coordenada(
+            contexto,
+            preparacao.operacao_id,
+        )
+
+    with sqlite3.connect(contexto.caminhos.banco) as conexao:
+        assert conexao.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert resultado.evidencia.is_file()
+
+
+def test_inspecao_recusa_tentativa_corrompida_com_banco_final_valido(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+    resultado = _avancar_migracao(preparacao.operacao_id, contexto)
+    tentativa = resultado.evidencia.parent / "migration-attempt.json"
+    tentativa.write_bytes(b"{corrompido\n")
+
+    with pytest.raises(MigracaoCoordenadaError, match="tentativa documentada"):
+        inspecionar_evidencia_migracao_coordenada(
+            contexto,
+            preparacao.operacao_id,
+        )
+
+    assert resultado.evidencia.is_file()
+
+
+def test_inspecao_reautentica_pacote_vinculado_a_cadeia_documental(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+    _avancar_migracao(preparacao.operacao_id, contexto)
+    staging = preparacao.diario.parent / "staging"
+    (staging / "Sistema-PDV" / "Sistema-PDV.exe").write_bytes(b"adulterado")
+
+    with pytest.raises(MigracaoCoordenadaError, match="autenticado novamente"):
+        inspecionar_evidencia_migracao_coordenada(
+            contexto,
+            preparacao.operacao_id,
+        )
+
+
+def test_inspecao_aceita_cadeia_publicada_antes_de_interrupcao(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+
+    def interromper(etapa):
+        if etapa == "EVIDENCE_PUBLISHED":
+            raise SystemExit("interrupcao apos evidencia")
+
+    with pytest.raises(SystemExit):
+        _avancar_migracao(
+            preparacao.operacao_id,
+            contexto,
+            gancho=interromper,
+        )
+
+    evidencia = inspecionar_evidencia_migracao_coordenada(
+        contexto,
+        preparacao.operacao_id,
+    )
+    assert evidencia.migracoes_aplicadas == ()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+def test_migracao_autorizada_reutiliza_fixture_historica_real_t58(
+    tmp_path,
+    monkeypatch,
+):
+    identificador = "legado_0010_categorias"
+    contexto, _, preparacao, backup = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+        versao_origem=9,
+        migracoes=(identificador,),
+    )
+    _homologar_migracao_historica(monkeypatch)
+
+    resultado = _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert resultado.versao_origem == 9
+    assert resultado.versao_destino == VERSAO_ESQUEMA
+    assert resultado.migracoes_aplicadas == (identificador,)
+    conexao = sqlite3.connect(contexto.caminhos.banco)
+    try:
+        assert conexao.execute("PRAGMA user_version").fetchone()[0] == VERSAO_ESQUEMA
+    finally:
+        conexao.close()
+    assert inspecionar_evidencia_migracao_coordenada(
+        contexto,
+        preparacao.operacao_id,
+    ).backup_sha256 == backup.sha256
+
+
+def test_rota_historica_nao_homologada_continua_recusada(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+        versao_origem=9,
+        migracoes=("legado_0010_categorias",),
+    )
+
+    with pytest.raises(MigracaoCoordenadaError, match="homologada"):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+    with sqlite3.connect(contexto.caminhos.banco) as conexao:
+        assert conexao.execute("PRAGMA user_version").fetchone()[0] == 9
+
+
+@pytest.mark.parametrize("versao_destino", [9, VERSAO_ESQUEMA + 1])
+def test_downgrade_ou_destino_desconhecido_e_recusado(
+    tmp_path,
+    monkeypatch,
+    versao_destino,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+        versao_destino=versao_destino,
+        migracoes=("rota-inexistente",),
+    )
+
+    with pytest.raises(MigracaoCoordenadaError, match="T58 instalado"):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+@pytest.mark.parametrize("falha", ["ausente", "corrompido", "evidencia"])
+def test_backup_invalido_impede_migracao_e_restringe(
+    tmp_path,
+    monkeypatch,
+    falha,
+):
+    contexto, _, preparacao, backup = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+    if falha == "ausente":
+        backup.backup.unlink()
+    elif falha == "corrompido":
+        backup.backup.write_bytes(b"nao e sqlite")
+    else:
+        documento = json.loads(backup.evidencia.read_text(encoding="utf-8"))
+        documento["sha256"] = "0" * 64
+        backup.evidencia.write_bytes(serializar_json_canonico(documento) + b"\n")
+
+    with pytest.raises(CoordenadorAtualizacaoError):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+    assert not (preparacao.diario.parent / "migration").exists()
+
+
+def test_pacote_alterado_apos_backup_impede_migracao(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+    staging = preparacao.diario.parent / "staging"
+    (staging / "Sistema-PDV" / "Sistema-PDV.exe").write_bytes(b"alterado")
+
+    with pytest.raises(PacoteAtualizacaoRecusadoError):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+def test_schema_inicial_incompativel_impede_migracao(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+    conexao = sqlite3.connect(contexto.caminhos.banco)
+    try:
+        conexao.execute("DROP TABLE categorias")
+        conexao.commit()
+    finally:
+        conexao.close()
+
+    with pytest.raises(MigracaoCoordenadaError):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+def test_falha_t58_antes_do_commit_preserva_fixture_e_nao_repete(
+    tmp_path,
+    monkeypatch,
+):
+    identificador = "legado_0010_categorias"
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+        versao_origem=9,
+        migracoes=(identificador,),
+    )
+    homologadas = list(_homologar_migracao_historica(monkeypatch))
+    original = homologadas[-1]
+
+    def aplicar_e_falhar(conexao):
+        original.aplicar(conexao)
+        raise RuntimeError("falha antes do commit")
+
+    homologadas[-1] = MigracaoVersionada(
+        original.origem,
+        original.destino,
+        original.identificador,
+        aplicar_e_falhar,
+        False,
+        DeclaracaoCompatibilidade.COMPATIVEL,
+        original.homologacao,
+    )
+    monkeypatch.setattr(migracoes_service, "MIGRACOES", tuple(homologadas))
+
+    with pytest.raises(MigracaoCoordenadaError):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    conexao = sqlite3.connect(contexto.caminhos.banco)
+    try:
+        assert conexao.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert "categorias" not in {
+            linha[0]
+            for linha in conexao.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    finally:
+        conexao.close()
+    falha = json.loads(
+        (preparacao.diario.parent / "migration" / "migration-failure.json")
+        .read_text(encoding="utf-8")
+    )
+    assert falha["database_may_have_changed"] is True
+    with pytest.raises(MigracaoCoordenadaError):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+
+def test_falha_apos_commit_mantem_banco_modificado_em_restricao(
+    tmp_path,
+    monkeypatch,
+):
+    identificador = "legado_0010_categorias"
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+        versao_origem=9,
+        migracoes=(identificador,),
+    )
+    _homologar_migracao_historica(monkeypatch)
+    executar_original = coordenador.executar_migracoes
+
+    def executar_e_falhar(*args, **kwargs):
+        executar_original(*args, **kwargs)
+        raise RuntimeError("falha apos commit")
+
+    monkeypatch.setattr(coordenador, "executar_migracoes", executar_e_falhar)
+
+    with pytest.raises(MigracaoCoordenadaError):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    conexao = sqlite3.connect(contexto.caminhos.banco)
+    try:
+        assert conexao.execute("PRAGMA user_version").fetchone()[0] == VERSAO_ESQUEMA
+    finally:
+        conexao.close()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+    assert (preparacao.diario.parent / "backup" / "pre-update.sqlite3").is_file()
+
+
+def test_schema_final_incompativel_e_detectado_apos_commit(
+    tmp_path,
+    monkeypatch,
+):
+    identificador = "legado_0010_categorias"
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+        versao_origem=9,
+        migracoes=(identificador,),
+    )
+    _homologar_migracao_historica(monkeypatch)
+    executar_original = coordenador.executar_migracoes
+
+    def executar_e_adulterar(*args, **kwargs):
+        resultado = executar_original(*args, **kwargs)
+        conexao = sqlite3.connect(contexto.caminhos.banco)
+        try:
+            conexao.execute("DROP INDEX ix_produtos_categoria_ativo_nome")
+            conexao.commit()
+        finally:
+            conexao.close()
+        return resultado
+
+    monkeypatch.setattr(coordenador, "executar_migracoes", executar_e_adulterar)
+
+    with pytest.raises(MigracaoCoordenadaError, match="banco final"):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+    assert not (
+        preparacao.diario.parent / "migration" / "migration-evidence.json"
+    ).exists()
+
+
+def test_interrupcao_durante_ddl_reverte_transacao_e_restringe(
+    tmp_path,
+    monkeypatch,
+):
+    identificador = "legado_0010_categorias"
+    contexto, _, preparacao, _ = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+        versao_origem=9,
+        migracoes=(identificador,),
+    )
+    homologadas = list(_homologar_migracao_historica(monkeypatch))
+    original = homologadas[-1]
+
+    def aplicar_e_interromper(conexao):
+        original.aplicar(conexao)
+        raise SystemExit("interrupcao durante DDL")
+
+    homologadas[-1] = MigracaoVersionada(
+        original.origem,
+        original.destino,
+        original.identificador,
+        aplicar_e_interromper,
+        False,
+        DeclaracaoCompatibilidade.COMPATIVEL,
+        original.homologacao,
+    )
+    monkeypatch.setattr(migracoes_service, "MIGRACOES", tuple(homologadas))
+
+    with pytest.raises(SystemExit):
+        _avancar_migracao(preparacao.operacao_id, contexto)
+
+    conexao = sqlite3.connect(contexto.caminhos.banco)
+    try:
+        assert conexao.execute("PRAGMA user_version").fetchone()[0] == 9
+    finally:
+        conexao.close()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+@pytest.mark.parametrize(
+    "etapa",
+    ["ATTEMPT_RECORDED", "BEFORE_MIGRATION", "MIGRATION_EXECUTED"],
+)
+def test_interrupcao_na_migracao_preserva_evidencias_e_restringe(
+    tmp_path,
+    monkeypatch,
+    etapa,
+):
+    identificador = "legado_0010_categorias"
+    contexto, _, preparacao, backup = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+        versao_origem=9,
+        migracoes=(identificador,),
+    )
+    _homologar_migracao_historica(monkeypatch)
+
+    def interromper(atual):
+        if atual == etapa:
+            raise SystemExit("interrupcao simulada")
+
+    with pytest.raises(SystemExit):
+        _avancar_migracao(
+            preparacao.operacao_id,
+            contexto,
+            gancho=interromper,
+        )
+
+    assert _hash(backup.backup) == backup.sha256
+    assert (preparacao.diario.parent / "migration" / "migration-attempt.json").is_file()
+    assert (preparacao.diario.parent / "migration" / "migration-failure.json").is_file()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+def test_migracao_nao_altera_executavel_configuracao_ou_backups(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao, backup = _preparar_operacao_migracao(
+        tmp_path,
+        monkeypatch,
+    )
+    backup_existente = (
+        contexto.caminhos.raiz_ambiente / "backups" / "existente.backup-test"
+    )
+    configuracao = contexto.caminhos.configuracao / "pdv.json"
+    antes = {
+        "executavel": _hash(contexto.caminho_executavel),
+        "configuracao": _hash(configuracao),
+        "backup_existente": _hash(backup_existente),
+        "backup_operacao": _hash(backup.backup),
+        "evidencia_backup": _hash(backup.evidencia),
+    }
+
+    _avancar_migracao(preparacao.operacao_id, contexto)
+
+    assert _hash(contexto.caminho_executavel) == antes["executavel"]
+    assert _hash(configuracao) == antes["configuracao"]
+    assert _hash(backup_existente) == antes["backup_existente"]
+    assert _hash(backup.backup) == antes["backup_operacao"]
+    assert _hash(backup.evidencia) == antes["evidencia_backup"]
