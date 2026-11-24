@@ -256,18 +256,21 @@ offline em VM Windows limpa permanecem pendentes.
 
 ### Coordenador administrativo de atualização
 
-O T60-C.1 fornece somente a fundação de preparação. O serviço não é chamado na
-abertura do PDV e ainda não possui comando para atualização comercial. Quando o
-futuro fluxo administrativo for autorizado, ele copiará o pacote externo para
+O T60-C.1 fornece a fundação de preparação e o T60-C.2 acrescenta o backup
+pré-atualização validado. O serviço não é chamado na abertura do PDV e ainda não
+possui comando para atualização comercial. Quando o futuro fluxo administrativo
+for autorizado, ele copiará o pacote externo para
 `%PROGRAMDATA%\Sistema-PDV\<ambiente>\administrative\update-coordinator`,
 verificará a cópia protegida e manterá o runtime bloqueado após
-`PACKAGE_VALIDATED`.
+`BACKUP_VALIDATED`.
 
 O diário encadeado e `maintenance/state.json` não são mecanismos de retomada
 automática. Estado ausente, corrompido, divergente ou interrompido exige
-manutenção administrativa. Backup pré-migração, T58, publicação, teste de saúde,
-conclusão e recuperação permanecem apenas como interfaces futuras. Como a
-âncora comercial ainda é vazia, nenhuma preparação real é aceita nesta etapa.
+manutenção administrativa. O backup usa a API SQLite, é validado novamente e
+fica vinculado ao UUID por evidência com tamanho e SHA-256, sem retenção nem
+restauração. T58, publicação, teste de saúde, conclusão e recuperação permanecem
+apenas como interfaces futuras. Como a âncora comercial ainda é vazia, nenhum
+fluxo real é aceito nesta etapa.
 
 ## Exportação de diagnóstico
 

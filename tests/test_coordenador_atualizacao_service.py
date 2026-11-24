@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
+import sqlite3
 from uuid import uuid4
 
 import pytest
@@ -21,12 +23,15 @@ from services.contexto_instalacao_service import (
 import services.coordenador_atualizacao_service as coordenador
 from services.coordenador_atualizacao_service import (
     AncoraConfiancaAusenteError,
+    BackupPreAtualizacaoError,
     DiarioAtualizacaoError,
     EstadoAtualizacao,
     ExclusividadeAtualizacaoError,
     PacoteAtualizacaoRecusadoError,
     StagingAtualizacaoError,
     TRANSICOES_ATUALIZACAO,
+    avancar_backup_pre_atualizacao,
+    inspecionar_evidencia_backup_pre_atualizacao,
     inspecionar_diario_atualizacao,
     preparar_atualizacao_comercial,
 )
@@ -239,6 +244,26 @@ def _executar(
     )
 
 
+def _avancar_backup(
+    operacao_id,
+    contexto,
+    *,
+    backend=None,
+    gancho=None,
+    criar_copia=coordenador.criar_copia_sqlite_consistente,
+):
+    return avancar_backup_pre_atualizacao(
+        operacao_id,
+        contexto,
+        verificar_administrador=lambda: True,
+        verificar_aplicativo_encerrado=lambda: True,
+        backend_mutex=backend or BackendMutexMemoria(),
+        verificar_acl_administrativa=_acl_valida,
+        ao_avancar=gancho,
+        criar_copia=criar_copia,
+    )
+
+
 def _estado_manutencao(contexto):
     return json.loads(
         contexto.caminhos.estado_manutencao.read_text(encoding="utf-8")
@@ -247,6 +272,18 @@ def _estado_manutencao(contexto):
 
 def _hash(caminho: Path) -> str:
     return hashlib.sha256(caminho.read_bytes()).hexdigest()
+
+
+def _preparar_operacao_backup(tmp_path, monkeypatch):
+    contexto = _criar_contexto(tmp_path)
+    pacote, publica = _criar_pacote(tmp_path)
+    monkeypatch.setattr(
+        manifesto_service,
+        "CHAVES_PUBLICAS_COMERCIAIS",
+        {CHAVE_ID: publica},
+    )
+    preparacao = _executar(pacote, contexto)
+    return contexto, pacote, preparacao
 
 
 def _reescrever_diario(resultado, contexto, alterar):
@@ -323,6 +360,473 @@ def test_preparacao_valida_copia_autentica_e_mantem_runtime_bloqueado(
     assert diario["state"] == "PACKAGE_VALIDATED"
     assert diario["package_id"] == resultado.pacote.pacote_id
     assert diario["build_id"] == BUILD_ID
+
+
+def test_backup_pre_atualizacao_valido_encadeia_evidencia_e_estado(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+
+    resultado = _avancar_backup(
+        preparacao.operacao_id,
+        contexto,
+    )
+
+    assert resultado.estado is EstadoAtualizacao.BACKUP_VALIDATED
+    assert resultado.backup.is_file()
+    assert resultado.evidencia.is_file()
+    assert resultado.tamanho_bytes == resultado.backup.stat().st_size
+    assert resultado.sha256 == _hash(resultado.backup)
+    evidencia = inspecionar_evidencia_backup_pre_atualizacao(
+        contexto,
+        preparacao.operacao_id,
+    )
+    assert evidencia.sha256 == resultado.sha256
+    assert evidencia.instalacao_id == contexto.instalacao_id
+    assert evidencia.versao_schema == VERSAO_ESQUEMA
+    diario = inspecionar_diario_atualizacao(
+        contexto,
+        preparacao.operacao_id,
+    )
+    assert diario["state"] == "BACKUP_VALIDATED"
+    assert _estado_manutencao(contexto)["status"] == "BACKUP_VALIDATED"
+
+
+def test_evidencia_adulterada_e_recusada_sem_restaurar_backup(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    resultado = _avancar_backup(preparacao.operacao_id, contexto)
+    backup_antes = _hash(resultado.backup)
+    documento = json.loads(resultado.evidencia.read_text(encoding="utf-8"))
+    documento["sha256"] = "0" * 64
+    resultado.evidencia.write_bytes(serializar_json_canonico(documento) + b"\n")
+
+    with pytest.raises(BackupPreAtualizacaoError, match="diverge"):
+        inspecionar_evidencia_backup_pre_atualizacao(
+            contexto,
+            preparacao.operacao_id,
+        )
+
+    assert _hash(resultado.backup) == backup_antes
+
+
+def test_backup_pre_atualizacao_inclui_commit_presente_no_wal(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    conexao = sqlite3.connect(contexto.caminhos.banco)
+    try:
+        assert conexao.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+        conexao.execute("PRAGMA wal_autocheckpoint = 0")
+        categoria_id = conexao.execute(
+            "INSERT INTO categorias (nome, nome_chave) VALUES ('Geral', 'geral')"
+        ).lastrowid
+        conexao.execute(
+            """
+            INSERT INTO produtos (
+                codigo, nome, categoria_id, forma_venda,
+                preco_venda_centavos, origem
+            ) VALUES ('t60c2-wal', 'Produto WAL', ?, 'UNIDADE', 2300, 'COMPRADO')
+            """,
+            (categoria_id,),
+        )
+        conexao.commit()
+
+        resultado = _avancar_backup(preparacao.operacao_id, contexto)
+    finally:
+        conexao.close()
+
+    copia = sqlite3.connect(resultado.backup)
+    try:
+        assert copia.execute(
+            "SELECT nome FROM produtos WHERE codigo = 't60c2-wal'"
+        ).fetchone() == ("Produto WAL",)
+    finally:
+        copia.close()
+
+
+def test_backup_pre_atualizacao_preserva_arquivos_operacionais(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    backup_existente = (
+        contexto.caminhos.raiz_ambiente / "backups" / "existente.backup-test"
+    )
+    configuracao = contexto.caminhos.configuracao / "pdv.json"
+    antes = {
+        "banco": _hash(contexto.caminhos.banco),
+        "backup": _hash(backup_existente),
+        "config": _hash(configuracao),
+        "exe": _hash(contexto.caminho_executavel),
+    }
+
+    _avancar_backup(preparacao.operacao_id, contexto)
+
+    assert _hash(contexto.caminhos.banco) == antes["banco"]
+    assert _hash(backup_existente) == antes["backup"]
+    assert _hash(configuracao) == antes["config"]
+    assert _hash(contexto.caminho_executavel) == antes["exe"]
+
+
+def test_backup_corrompido_apos_publicacao_restringe_e_preserva_evidencia(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+
+    def corromper(etapa):
+        if etapa == "BACKUP_PUBLISHED":
+            caminho = (
+                preparacao.diario.parent
+                / "backup"
+                / "pre-update.sqlite3"
+            )
+            caminho.write_bytes(b"sqlite corrompido")
+
+    with pytest.raises(BackupPreAtualizacaoError):
+        _avancar_backup(
+            preparacao.operacao_id,
+            contexto,
+            gancho=corromper,
+        )
+
+    diretorio = preparacao.diario.parent / "backup"
+    assert (diretorio / "pre-update.sqlite3").read_bytes() == b"sqlite corrompido"
+    assert (diretorio / "backup-evidence.json").is_file()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+def test_schema_divergente_antes_do_backup_restringe_sem_migrar(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    conexao = sqlite3.connect(contexto.caminhos.banco)
+    try:
+        conexao.execute("PRAGMA user_version = 9")
+        conexao.commit()
+    finally:
+        conexao.close()
+
+    with pytest.raises(BackupPreAtualizacaoError):
+        _avancar_backup(preparacao.operacao_id, contexto)
+
+    conexao = sqlite3.connect(contexto.caminhos.banco)
+    try:
+        assert conexao.execute("PRAGMA user_version").fetchone()[0] == 9
+    finally:
+        conexao.close()
+    assert not (preparacao.diario.parent / "backup").exists()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+@pytest.mark.parametrize("falha", [OSError("sem espaço"), PermissionError("negado")])
+def test_falha_de_escrita_do_backup_restringe_sem_repetir(
+    tmp_path,
+    monkeypatch,
+    falha,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+
+    def falhar(*args, **kwargs):
+        raise falha
+
+    with pytest.raises(BackupPreAtualizacaoError):
+        _avancar_backup(
+            preparacao.operacao_id,
+            contexto,
+            criar_copia=falhar,
+        )
+
+    assert (preparacao.diario.parent / "backup").is_dir()
+    assert not (preparacao.diario.parent / "backup" / "pre-update.sqlite3").exists()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+    with pytest.raises(BackupPreAtualizacaoError):
+        _avancar_backup(preparacao.operacao_id, contexto)
+
+
+def test_staging_adulterado_impede_backup_e_restringe_operacao(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    executavel = preparacao.staging / "Sistema-PDV" / "Sistema-PDV.exe"
+    executavel.write_bytes(b"candidato adulterado")
+
+    with pytest.raises(PacoteAtualizacaoRecusadoError):
+        _avancar_backup(preparacao.operacao_id, contexto)
+
+    assert not (preparacao.diario.parent / "backup").exists()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+def test_diario_divergente_impede_backup_sem_acrescentar_evento(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    eventos = preparacao.diario.parent / "events"
+    ultimo = sorted(eventos.iterdir())[-1]
+    conteudo = json.loads(ultimo.read_text(encoding="utf-8"))
+    conteudo["previous_state"] = "PREPARING"
+    ultimo.write_bytes(serializar_json_canonico(conteudo) + b"\n")
+    quantidade_antes = len(tuple(eventos.iterdir()))
+
+    with pytest.raises(DiarioAtualizacaoError):
+        _avancar_backup(preparacao.operacao_id, contexto)
+
+    assert len(tuple(eventos.iterdir())) == quantidade_antes
+    assert not (preparacao.diario.parent / "backup").exists()
+
+
+def test_manutencao_divergente_impede_continuacao_do_backup(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    manutencao = _estado_manutencao(contexto)
+    manutencao["operation_id"] = str(uuid4())
+    contexto.caminhos.estado_manutencao.write_bytes(
+        serializar_json_canonico(manutencao) + b"\n"
+    )
+
+    with pytest.raises(DiarioAtualizacaoError, match="diverge"):
+        _avancar_backup(preparacao.operacao_id, contexto)
+
+    assert not (preparacao.diario.parent / "backup").exists()
+
+
+@pytest.mark.parametrize("administrador,encerrado", [(False, True), (True, False)])
+def test_backup_exige_administrador_e_aplicativo_encerrado(
+    tmp_path,
+    monkeypatch,
+    administrador,
+    encerrado,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+
+    with pytest.raises((coordenador.AutorizacaoCoordenadorError, ExclusividadeAtualizacaoError)):
+        avancar_backup_pre_atualizacao(
+            preparacao.operacao_id,
+            contexto,
+            verificar_administrador=lambda: administrador,
+            verificar_aplicativo_encerrado=lambda: encerrado,
+            backend_mutex=BackendMutexMemoria(),
+            verificar_acl_administrativa=_acl_valida,
+        )
+
+    assert not (preparacao.diario.parent / "backup").exists()
+
+
+def test_resultado_orfao_impede_nova_copia_e_e_restritivo(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    diretorio = preparacao.diario.parent / "backup"
+    diretorio.mkdir()
+    parcial = diretorio / ".backup-parcial.tmp"
+    parcial.write_bytes(b"parcial")
+
+    with pytest.raises(BackupPreAtualizacaoError, match="tentativa"):
+        _avancar_backup(preparacao.operacao_id, contexto)
+
+    assert parcial.read_bytes() == b"parcial"
+    assert not (diretorio / "pre-update.sqlite3").exists()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+@pytest.mark.parametrize("diretorio_recusado", ["staging", "backup"])
+def test_acl_indemonstravel_no_staging_ou_backup_impede_copia(
+    tmp_path,
+    monkeypatch,
+    diretorio_recusado,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+
+    def verificar_acl(caminho, grupo):
+        resultado = _acl_valida()
+        if caminho.name == diretorio_recusado:
+            resultado["owner_sid"] = SID_OPERADORES_TESTE
+        return resultado
+
+    with pytest.raises(StagingAtualizacaoError):
+        avancar_backup_pre_atualizacao(
+            preparacao.operacao_id,
+            contexto,
+            verificar_administrador=lambda: True,
+            verificar_aplicativo_encerrado=lambda: True,
+            backend_mutex=BackendMutexMemoria(),
+            verificar_acl_administrativa=verificar_acl,
+        )
+
+    caminho_backup = preparacao.diario.parent / "backup" / "pre-update.sqlite3"
+    assert not caminho_backup.exists()
+
+
+def test_banco_ausente_restringe_sem_criar_backup(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    contexto.caminhos.banco.unlink()
+
+    with pytest.raises(BackupPreAtualizacaoError):
+        _avancar_backup(preparacao.operacao_id, contexto)
+
+    assert not (preparacao.diario.parent / "backup").exists()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+
+
+def test_banco_com_hard_link_e_recusado_sem_modificar_arquivos(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    atalho = contexto.caminhos.dados / "atalho-externo.db"
+    os.link(contexto.caminhos.banco, atalho)
+    hash_antes = _hash(contexto.caminhos.banco)
+
+    with pytest.raises(BackupPreAtualizacaoError, match="redirecionamento"):
+        _avancar_backup(preparacao.operacao_id, contexto)
+
+    assert _hash(contexto.caminhos.banco) == hash_antes
+    assert _hash(atalho) == hash_antes
+    assert not (preparacao.diario.parent / "backup").exists()
+
+
+def test_falha_do_validador_nao_publica_copia_como_backup(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+
+    def criar_com_validacao_recusada(origem, destino, *, validador):
+        def recusar(_):
+            raise BackupPreAtualizacaoError("validação simulada")
+
+        return coordenador.criar_copia_sqlite_consistente(
+            origem,
+            destino,
+            validador=recusar,
+        )
+
+    with pytest.raises(BackupPreAtualizacaoError):
+        _avancar_backup(
+            preparacao.operacao_id,
+            contexto,
+            criar_copia=criar_com_validacao_recusada,
+        )
+
+    diretorio = preparacao.diario.parent / "backup"
+    assert diretorio.is_dir()
+    assert not (diretorio / "pre-update.sqlite3").exists()
+    assert not (diretorio / "backup-evidence.json").exists()
+
+
+def test_uuid_incorreto_preserva_identidade_da_operacao_valida(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    inexistente = str(uuid4())
+    eventos = preparacao.diario.parent / "events"
+    hashes_antes = {
+        caminho.name: _hash(caminho) for caminho in sorted(eventos.iterdir())
+    }
+
+    with pytest.raises(StagingAtualizacaoError, match="válida"):
+        _avancar_backup(inexistente, contexto)
+
+    manutencao = _estado_manutencao(contexto)
+    assert manutencao["status"] == "UPDATE_RESTRICTED"
+    assert manutencao["operation_id"] == preparacao.operacao_id
+    assert manutencao["coordinator_state"] == "PACKAGE_VALIDATED"
+    assert manutencao["block_reason"] == "EXISTING_OPERATION_REQUIRES_REVIEW"
+    assert inexistente not in contexto.caminhos.estado_manutencao.read_text(encoding="utf-8")
+    assert {
+        caminho.name: _hash(caminho) for caminho in sorted(eventos.iterdir())
+    } == hashes_antes
+    assert not (preparacao.diario.parent / "backup").exists()
+
+
+@pytest.mark.parametrize("abandonado", [False, True])
+def test_mutex_indisponivel_ou_abandonado_nao_cria_backup(
+    tmp_path,
+    monkeypatch,
+    abandonado,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    backend = BackendMutexMemoria(falhar=not abandonado, abandonado=abandonado)
+
+    with pytest.raises(ExclusividadeAtualizacaoError):
+        _avancar_backup(
+            preparacao.operacao_id,
+            contexto,
+            backend=backend,
+        )
+
+    assert not (preparacao.diario.parent / "backup").exists()
+
+
+def test_operacao_inexistente_ou_ambigua_bloqueia_sem_novo_backup(
+    tmp_path,
+    monkeypatch,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+    outra = preparacao.diario.parent.parent / str(uuid4())
+    outra.mkdir()
+
+    with pytest.raises(BackupPreAtualizacaoError, match="ambíguo"):
+        _avancar_backup(str(uuid4()), contexto)
+
+    assert not (preparacao.diario.parent / "backup").exists()
+    manutencao = _estado_manutencao(contexto)
+    assert manutencao["status"] == "UPDATE_RESTRICTED"
+    assert "operation_id" not in manutencao
+
+
+@pytest.mark.parametrize("etapa", ["BEFORE_BACKUP", "BACKUP_PUBLISHED"])
+def test_interrupcao_preserva_evidencias_e_impede_repeticao(
+    tmp_path,
+    monkeypatch,
+    etapa,
+):
+    contexto, _, preparacao = _preparar_operacao_backup(tmp_path, monkeypatch)
+
+    def interromper(atual):
+        if atual == etapa:
+            raise SystemExit("interrupção simulada")
+
+    with pytest.raises(SystemExit):
+        _avancar_backup(
+            preparacao.operacao_id,
+            contexto,
+            gancho=interromper,
+        )
+
+    diretorio = preparacao.diario.parent / "backup"
+    assert diretorio.is_dir()
+    if etapa == "BACKUP_PUBLISHED":
+        assert (diretorio / "pre-update.sqlite3").is_file()
+    assert _estado_manutencao(contexto)["status"] == "UPDATE_RESTRICTED"
+    conteudo_antes = {
+        caminho.name: _hash(caminho)
+        for caminho in diretorio.iterdir()
+        if caminho.is_file()
+    }
+    with pytest.raises(BackupPreAtualizacaoError):
+        _avancar_backup(preparacao.operacao_id, contexto)
+    assert {
+        caminho.name: _hash(caminho)
+        for caminho in diretorio.iterdir()
+        if caminho.is_file()
+    } == conteudo_antes
 
 
 def test_acl_administrativa_e_comprovada_antes_da_copia(tmp_path, monkeypatch):

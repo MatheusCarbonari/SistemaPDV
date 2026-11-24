@@ -427,6 +427,17 @@
   histórico anterior, o coordenador só reutiliza UUID e estado comprovados por
   um único diário válido; ambiguidades bloqueiam sem fabricar identidade ou
   transição e sem alterar os arquivos históricos.
+- **DEC-065** — O T60-C.2 só avança o UUID existente de `PACKAGE_VALIDATED` para
+  `BACKUP_VALIDATED`. Após revalidar exclusividade, identidade, diário,
+  manutenção, ACLs e pacote assinado, cria uma cópia pela API de backup SQLite
+  dentro da operação. A cópia deve preservar a versão/schema de origem, passar
+  por integridade e leitura independentes e possuir evidência canônica com
+  instalação, pacote/build, tamanho e SHA-256. Resultado parcial ou órfão não é
+  repetido nem removido automaticamente e mantém a instalação restrita. Esta
+  evidência não integra retenção local/externa e não autoriza migração,
+  restauração, publicação de aplicativo, rollback ou retorno a `IDLE`. O núcleo
+  T55 fecha as conexões e sincroniza fisicamente o temporário validado antes da
+  publicação exclusiva; falha no `fsync` impede a publicação.
 
 ## Decisões que exigem cuidado
 - O código do produto pode ser alterado somente sem itens na venda em andamento;

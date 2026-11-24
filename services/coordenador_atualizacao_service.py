@@ -31,6 +31,10 @@ from services.instancia_unica_service import (
     InstanciaUnicaError,
     adquirir_manutencao_exclusiva,
 )
+from services.backup_local_service import (
+    BackupLocalError,
+    criar_copia_sqlite_consistente,
+)
 import services.manifesto_pacote_service as manifesto_service
 from services.manifesto_pacote_service import (
     ManifestoPacoteError,
@@ -53,6 +57,10 @@ DIREITO_LER_EXECUTAR = 0x200A9
 MASCARA_ESCRITA_CONTROLE = 0x500D0156
 CAUSA_OPERACAO_EXISTENTE = "EXISTING_OPERATION_REQUIRES_REVIEW"
 CAUSA_OPERACOES_AMBIGUAS = "UPDATE_HISTORY_AMBIGUOUS"
+CONTRATO_EVIDENCIA_BACKUP_VERSAO = 1
+NOME_DIRETORIO_BACKUP_ATUALIZACAO = "backup"
+NOME_BACKUP_ATUALIZACAO = "pre-update.sqlite3"
+NOME_EVIDENCIA_BACKUP = "backup-evidence.json"
 
 _CAMPOS_EVENTO = frozenset(
     {
@@ -91,6 +99,23 @@ _CAMPOS_ESTADO = frozenset(
         "package_id",
         "build_id",
         "updated_at_utc",
+    }
+)
+_CAMPOS_EVIDENCIA_BACKUP = frozenset(
+    {
+        "contract_version",
+        "operation_id",
+        "product_id",
+        "environment_id",
+        "installation_id",
+        "package_id",
+        "build_id",
+        "application_version_source",
+        "schema_version_source",
+        "backup_file",
+        "size_bytes",
+        "sha256",
+        "validated_at_utc",
     }
 )
 
@@ -181,6 +206,10 @@ class PacoteAtualizacaoRecusadoError(CoordenadorAtualizacaoError):
     pass
 
 
+class BackupPreAtualizacaoError(CoordenadorAtualizacaoError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class ResultadoPreparacaoAtualizacao:
     operacao_id: str
@@ -188,6 +217,26 @@ class ResultadoPreparacaoAtualizacao:
     staging: Path
     diario: Path
     pacote: ResultadoVerificacaoPacote
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenciaBackupPreAtualizacao:
+    operacao_id: str
+    instalacao_id: str
+    caminho_backup: Path
+    tamanho_bytes: int
+    sha256: str
+    versao_schema: int
+
+
+@dataclass(frozen=True, slots=True)
+class ResultadoBackupPreAtualizacao:
+    operacao_id: str
+    estado: EstadoAtualizacao
+    backup: Path
+    evidencia: Path
+    sha256: str
+    tamanho_bytes: int
 
 
 @dataclass(slots=True)
@@ -421,6 +470,212 @@ def preparar_atualizacao_comercial(
         raise
 
 
+def avancar_backup_pre_atualizacao(
+    operacao_id: str,
+    contexto: ContextoInstalacao,
+    *,
+    verificar_administrador: Callable[[], bool] | None = None,
+    verificar_aplicativo_encerrado: Callable[[], bool] | None = None,
+    backend_mutex: BackendMutex | None = None,
+    agora: Callable[[], datetime] | None = None,
+    verificar_acl_administrativa: Callable[[Path, str], dict] | None = None,
+    ao_avancar: Callable[[str], None] | None = None,
+    criar_copia: Callable[..., Path] = criar_copia_sqlite_consistente,
+) -> ResultadoBackupPreAtualizacao:
+    """Valida e registra o backup da operação já preparada, sem migrar."""
+    _exigir_administrador(verificar_administrador or _processo_windows_elevado)
+    _validar_uuid(operacao_id)
+    relogio = agora or (lambda: datetime.now(UTC))
+    diario: _DiarioAtualizacao | None = None
+
+    try:
+        with adquirir_manutencao_exclusiva(
+            contexto,
+            backend=backend_mutex,
+        ) as exclusividade:
+            if exclusividade.mutex_abandonado:
+                raise ExclusividadeAtualizacaoError(
+                    "A exclusividade anterior terminou de forma inesperada."
+                )
+            validar_identidade_comercial_para_manutencao(contexto)
+            if not manifesto_service.CHAVES_PUBLICAS_COMERCIAIS:
+                raise AncoraConfiancaAusenteError(
+                    "Nenhuma âncora comercial foi autorizada para atualizações."
+                )
+            _exigir_aplicativo_encerrado(
+                verificar_aplicativo_encerrado
+                or _nenhum_sistema_pdv_em_execucao
+            )
+            verificador_acl = (
+                verificar_acl_administrativa
+                or _verificar_acl_administrativa_windows
+            )
+            _, operacoes = _preparar_area_administrativa(
+                contexto,
+                verificador_acl,
+            )
+            diretorio_operacao = _selecionar_operacao_exclusiva(
+                contexto,
+                operacoes,
+                operacao_id,
+                verificador_acl,
+            )
+            contrato = obter_contrato_acl(contexto)
+            eventos = diretorio_operacao / "events"
+            staging = diretorio_operacao / "staging"
+            for caminho in (diretorio_operacao, eventos, staging):
+                _validar_area_sob_raiz(operacoes, caminho)
+                _comprovar_acl_administrativa(
+                    caminho,
+                    contrato.grupo_operadores,
+                    False,
+                    verificador_acl,
+                )
+
+            estado = inspecionar_diario_atualizacao(contexto, operacao_id)
+            if estado["state"] != EstadoAtualizacao.PACKAGE_VALIDATED.value:
+                raise BackupPreAtualizacaoError(
+                    "A operação não está pronta para o backup pré-atualização."
+                )
+            diario = _carregar_diario_existente(
+                contexto,
+                diretorio_operacao,
+                estado,
+                relogio,
+            )
+            _validar_origem_sqlite_administrativa(contexto)
+            versao_aplicativo, versao_schema = _obter_origem_confiavel(contexto)
+            if (
+                versao_aplicativo != diario.versao_aplicativo_origem
+                or versao_schema != diario.versao_schema_origem
+            ):
+                raise BackupPreAtualizacaoError(
+                    "A origem mudou desde a preparação administrativa."
+                )
+            pacote = verificar_pacote_assinado(
+                staging,
+                contexto=contexto,
+                versao_aplicativo_origem=versao_aplicativo,
+                versao_schema_origem=versao_schema,
+            )
+            if (
+                pacote.pacote_id != diario.pacote_id
+                or pacote.build_id != diario.build_id
+            ):
+                raise PacoteAtualizacaoRecusadoError(
+                    "O pacote no staging não corresponde ao diário administrativo."
+                )
+
+            diretorio_backup = diretorio_operacao / NOME_DIRETORIO_BACKUP_ATUALIZACAO
+            if diretorio_backup.exists() or diretorio_backup.is_symlink():
+                raise BackupPreAtualizacaoError(
+                    "Já existe resultado ou tentativa de backup nesta operação."
+                )
+            diretorio_backup.mkdir(exist_ok=False)
+            _validar_area_sob_raiz(diretorio_operacao, diretorio_backup)
+            _comprovar_acl_administrativa(
+                diretorio_backup,
+                contrato.grupo_operadores,
+                False,
+                verificador_acl,
+            )
+            _validar_origem_sqlite_administrativa(contexto)
+            _notificar_etapa_backup(ao_avancar, "BEFORE_BACKUP")
+            caminho_backup = diretorio_backup / NOME_BACKUP_ATUALIZACAO
+            copia_publicada = criar_copia(
+                contexto.caminhos.banco,
+                caminho_backup,
+                validador=lambda caminho: _validar_backup_sqlite_atualizacao(
+                    caminho,
+                    versao_schema,
+                ),
+            )
+            try:
+                if not os.path.samefile(copia_publicada, caminho_backup):
+                    raise OSError
+            except (OSError, TypeError) as erro:
+                raise BackupPreAtualizacaoError(
+                    "O provedor não publicou a cópia no destino administrativo."
+                ) from erro
+            _notificar_etapa_backup(ao_avancar, "BACKUP_PUBLISHED")
+            evidencia = _publicar_evidencia_backup(
+                diario,
+                caminho_backup,
+                versao_schema,
+            )
+            _notificar_etapa_backup(ao_avancar, "EVIDENCE_PUBLISHED")
+            evidencia_validada = inspecionar_evidencia_backup_pre_atualizacao(
+                contexto,
+                operacao_id,
+            )
+            _transicionar(
+                diario,
+                EstadoAtualizacao.BACKUP_VALIDATED,
+                f"SQLITE_BACKUP_VALIDATED_SHA256_{evidencia_validada.sha256}",
+            )
+            _publicar_estado_manutencao(
+                contexto,
+                EstadoAtualizacao.BACKUP_VALIDATED.value,
+                operacao_id,
+                EstadoAtualizacao.BACKUP_VALIDATED,
+            )
+            _notificar_etapa_backup(ao_avancar, "BACKUP_VALIDATED")
+            inspecionar_diario_atualizacao(contexto, operacao_id)
+            return ResultadoBackupPreAtualizacao(
+                operacao_id=operacao_id,
+                estado=EstadoAtualizacao.BACKUP_VALIDATED,
+                backup=caminho_backup,
+                evidencia=evidencia,
+                sha256=evidencia_validada.sha256,
+                tamanho_bytes=evidencia_validada.tamanho_bytes,
+            )
+    except BaseException as erro:
+        if diario is not None and (
+            diario.estado is not EstadoAtualizacao.RESTRICTED_MAINTENANCE
+        ):
+            try:
+                _transicionar(
+                    diario,
+                    EstadoAtualizacao.RESTRICTED_MAINTENANCE,
+                    "BACKUP_PREPARATION_FAILED",
+                    codigo_erro=type(erro).__name__,
+                )
+            except Exception:
+                pass
+            try:
+                _publicar_estado_manutencao(
+                    contexto,
+                    STATUS_MANUTENCAO_RESTRITA,
+                    operacao_id,
+                    EstadoAtualizacao.RESTRICTED_MAINTENANCE,
+                )
+            except Exception:
+                pass
+        if isinstance(erro, CoordenadorAtualizacaoError):
+            raise
+        if isinstance(erro, ManifestoPacoteError):
+            raise PacoteAtualizacaoRecusadoError(
+                "O pacote em staging deixou de atender ao contrato comercial."
+            ) from erro
+        if isinstance(erro, BackupLocalError):
+            raise BackupPreAtualizacaoError(
+                "O backup pré-atualização não pôde ser produzido com segurança."
+            ) from erro
+        if isinstance(erro, MigracaoError):
+            raise BackupPreAtualizacaoError(
+                "A estrutura SQLite não pôde ser comprovada."
+            ) from erro
+        if isinstance(erro, (InstanciaUnicaError, ContextoInstalacaoError)):
+            raise ExclusividadeAtualizacaoError(
+                "A instalação não está disponível para o backup administrativo."
+            ) from erro
+        if isinstance(erro, Exception):
+            raise BackupPreAtualizacaoError(
+                "O backup falhou e a instalação permanece restrita."
+            ) from erro
+        raise
+
+
 def inspecionar_diario_atualizacao(
     contexto: ContextoInstalacao,
     operacao_id: str,
@@ -562,6 +817,270 @@ def inspecionar_diario_atualizacao(
             "O estado de manutenção diverge do diário administrativo."
         )
     return estado
+
+
+def inspecionar_evidencia_backup_pre_atualizacao(
+    contexto: ContextoInstalacao,
+    operacao_id: str,
+) -> EvidenciaBackupPreAtualizacao:
+    """Revalida arquivo, hash e metadados sem restaurar a cópia."""
+    _validar_uuid(operacao_id)
+    diretorio = (
+        _raiz_coordenador(contexto)
+        / "operations"
+        / operacao_id
+        / NOME_DIRETORIO_BACKUP_ATUALIZACAO
+    )
+    try:
+        _validar_area_sob_raiz(contexto.caminhos.administrativo, diretorio)
+    except StagingAtualizacaoError as erro:
+        raise BackupPreAtualizacaoError(
+            "A evidência de backup foi redirecionada."
+        ) from erro
+    documento = _ler_json_canonico_protegido(
+        diretorio / NOME_EVIDENCIA_BACKUP
+    )
+    if (
+        frozenset(documento) != _CAMPOS_EVIDENCIA_BACKUP
+        or documento.get("contract_version")
+        != CONTRATO_EVIDENCIA_BACKUP_VERSAO
+        or documento.get("operation_id") != operacao_id
+        or documento.get("product_id") != contexto.produto_id
+        or documento.get("environment_id") != contexto.ambiente_id
+        or documento.get("installation_id") != contexto.instalacao_id
+        or documento.get("backup_file") != NOME_BACKUP_ATUALIZACAO
+        or isinstance(documento.get("size_bytes"), bool)
+        or not isinstance(documento.get("size_bytes"), int)
+        or documento["size_bytes"] <= 0
+        or not _sha256_valido(documento.get("sha256"))
+        or isinstance(documento.get("schema_version_source"), bool)
+        or not isinstance(documento.get("schema_version_source"), int)
+        or not all(
+            isinstance(documento.get(campo), str) and documento[campo]
+            for campo in (
+                "package_id",
+                "build_id",
+                "application_version_source",
+                "validated_at_utc",
+            )
+        )
+    ):
+        raise BackupPreAtualizacaoError(
+            "A evidência de backup é estruturalmente inválida."
+        )
+    try:
+        instante = datetime.fromisoformat(documento["validated_at_utc"])
+    except (TypeError, ValueError) as erro:
+        raise BackupPreAtualizacaoError(
+            "A evidência de backup possui data inválida."
+        ) from erro
+    if instante.tzinfo is None:
+        raise BackupPreAtualizacaoError(
+            "A evidência de backup não identifica o instante UTC."
+        )
+    if instante.utcoffset() != datetime.now(UTC).utcoffset():
+        raise BackupPreAtualizacaoError(
+            "A evidência de backup não utiliza UTC."
+        )
+    estado_diario = inspecionar_diario_atualizacao(contexto, operacao_id)
+    if any(
+        documento[campo] != estado_diario[campo]
+        for campo in (
+            "package_id",
+            "build_id",
+            "application_version_source",
+            "schema_version_source",
+        )
+    ):
+        raise BackupPreAtualizacaoError(
+            "A evidência de backup diverge do diário administrativo."
+        )
+    caminho_backup = diretorio / NOME_BACKUP_ATUALIZACAO
+    tamanho, resumo = _medir_backup_publicado(caminho_backup)
+    if tamanho != documento["size_bytes"] or resumo != documento["sha256"]:
+        raise BackupPreAtualizacaoError(
+            "O arquivo de backup diverge da evidência administrativa."
+        )
+    _validar_backup_sqlite_atualizacao(
+        caminho_backup,
+        documento["schema_version_source"],
+    )
+    return EvidenciaBackupPreAtualizacao(
+        operacao_id=operacao_id,
+        instalacao_id=contexto.instalacao_id,
+        caminho_backup=caminho_backup,
+        tamanho_bytes=tamanho,
+        sha256=resumo,
+        versao_schema=documento["schema_version_source"],
+    )
+
+
+def _selecionar_operacao_exclusiva(
+    contexto: ContextoInstalacao,
+    operacoes: Path,
+    operacao_id: str,
+    verificar_acl: Callable[[Path, str], dict],
+) -> Path:
+    try:
+        entradas = tuple(operacoes.iterdir())
+    except OSError as erro:
+        raise BackupPreAtualizacaoError(
+            "O histórico de operações não pôde ser inspecionado."
+        ) from erro
+    if len(entradas) == 1 and entradas[0].name != operacao_id:
+        _bloquear_por_operacoes_existentes(
+            contexto,
+            operacoes,
+            entradas,
+            verificar_acl,
+        )
+    if len(entradas) != 1 or not entradas[0].is_dir():
+        _publicar_bloqueio_historico_ambiguo(
+            contexto,
+            CAUSA_OPERACOES_AMBIGUAS,
+        )
+        raise BackupPreAtualizacaoError(
+            "A operação solicitada está ausente ou o histórico é ambíguo."
+        )
+    _validar_area_sob_raiz(operacoes, entradas[0])
+    return entradas[0]
+
+
+def _carregar_diario_existente(
+    contexto: ContextoInstalacao,
+    diretorio: Path,
+    estado: dict,
+    agora: Callable[[], datetime],
+) -> _DiarioAtualizacao:
+    return _DiarioAtualizacao(
+        contexto=contexto,
+        operacao_id=estado["operation_id"],
+        diretorio=diretorio,
+        estado=EstadoAtualizacao(estado["state"]),
+        sequencia=estado["sequence"],
+        ultimo_hash=estado["last_event_sha256"],
+        versao_aplicativo_origem=estado["application_version_source"],
+        versao_schema_origem=estado["schema_version_source"],
+        agora=agora,
+        pacote_id=estado["package_id"],
+        build_id=estado["build_id"],
+    )
+
+
+def _validar_backup_sqlite_atualizacao(
+    caminho: Path,
+    versao_esperada: int,
+) -> None:
+    plano = inspecionar_migracao(caminho)
+    if plano.versao_inicial != versao_esperada:
+        raise BackupPreAtualizacaoError(
+            "A cópia SQLite não preservou a versão esperada do schema."
+        )
+
+
+def _validar_origem_sqlite_administrativa(
+    contexto: ContextoInstalacao,
+) -> None:
+    banco = contexto.caminhos.banco
+    auxiliares = (
+        banco,
+        banco.with_name(f"{banco.name}-wal"),
+        banco.with_name(f"{banco.name}-shm"),
+    )
+    for indice, caminho in enumerate(auxiliares):
+        if indice > 0 and not caminho.exists() and not caminho.is_symlink():
+            continue
+        try:
+            _validar_area_sob_raiz(contexto.caminhos.dados, caminho)
+            estado = os.lstat(caminho)
+            atributos = getattr(estado, "st_file_attributes", 0)
+            if (
+                not stat.S_ISREG(estado.st_mode)
+                or estado.st_nlink != 1
+                or bool(
+                    atributos
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                )
+            ):
+                raise OSError
+        except (OSError, StagingAtualizacaoError) as erro:
+            raise BackupPreAtualizacaoError(
+                "A origem SQLite está ausente ou possui redirecionamento indevido."
+            ) from erro
+
+
+def _publicar_evidencia_backup(
+    diario: _DiarioAtualizacao,
+    caminho_backup: Path,
+    versao_schema: int,
+) -> Path:
+    tamanho, resumo = _medir_backup_publicado(caminho_backup)
+    instante = diario.agora()
+    if instante.tzinfo is None:
+        raise BackupPreAtualizacaoError(
+            "O relógio administrativo deve informar UTC."
+        )
+    documento = {
+        "contract_version": CONTRATO_EVIDENCIA_BACKUP_VERSAO,
+        "operation_id": diario.operacao_id,
+        "product_id": diario.contexto.produto_id,
+        "environment_id": diario.contexto.ambiente_id,
+        "installation_id": diario.contexto.instalacao_id,
+        "package_id": diario.pacote_id,
+        "build_id": diario.build_id,
+        "application_version_source": diario.versao_aplicativo_origem,
+        "schema_version_source": versao_schema,
+        "backup_file": NOME_BACKUP_ATUALIZACAO,
+        "size_bytes": tamanho,
+        "sha256": resumo,
+        "validated_at_utc": instante.astimezone(UTC).isoformat(),
+    }
+    caminho = caminho_backup.parent / NOME_EVIDENCIA_BACKUP
+    _publicar_bytes_novo(
+        caminho,
+        serializar_json_canonico(documento) + b"\n",
+    )
+    return caminho
+
+
+def _medir_backup_publicado(caminho: Path) -> tuple[int, str]:
+    try:
+        estado = os.lstat(caminho)
+        atributos = getattr(estado, "st_file_attributes", 0)
+        if (
+            not stat.S_ISREG(estado.st_mode)
+            or estado.st_nlink != 1
+            or estado.st_size <= 0
+            or bool(
+                atributos & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            )
+        ):
+            raise OSError
+        resumo = hashlib.sha256()
+        with caminho.open("rb") as arquivo:
+            for bloco in iter(lambda: arquivo.read(1024 * 1024), b""):
+                resumo.update(bloco)
+    except OSError as erro:
+        raise BackupPreAtualizacaoError(
+            "O backup publicado não é um arquivo administrativo seguro."
+        ) from erro
+    return estado.st_size, resumo.hexdigest()
+
+
+def _sha256_valido(valor: object) -> bool:
+    return (
+        isinstance(valor, str)
+        and len(valor) == 64
+        and all(caractere in "0123456789abcdef" for caractere in valor)
+    )
+
+
+def _notificar_etapa_backup(
+    callback: Callable[[str], None] | None,
+    etapa: str,
+) -> None:
+    if callback is not None:
+        callback(etapa)
 
 
 def _bloquear_por_operacoes_existentes(

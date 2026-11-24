@@ -786,6 +786,42 @@ Binário Windows empacotado, arquivos de dados fora da instalação; instalador 
   entre contas reais, mutex entre sessões, interrupção abrupta e staging em
   mídia real ainda exigem homologação numa VM Windows limpa.
 
+## Backup pré-atualização validado — T60-C.2
+
+- A continuação recebe obrigatoriamente o UUID existente e aceita somente um
+  histórico exclusivo em `PACKAGE_VALIDATED`. Ela não chama a preparação, não
+  gera outro UUID e revalida Administrador elevado, mutex não abandonado,
+  aplicativo encerrado, identidade, diário/manutenção, DACLs e proprietário da
+  árvore administrativa.
+- O staging é autenticado novamente pelo contrato assinado T60-B.4. Pacote,
+  build, versão do aplicativo e schema devem permanecer iguais aos registrados
+  no diário; a âncora vazia continua bloqueando uso comercial real.
+- A origem SQLite é inspecionada sem escrita pelo T58 e recusada se ausente,
+  redirecionada, incompatível ou estruturalmente divergente. A cópia usa o núcleo
+  `sqlite3.Connection.backup` do T55, não cópia direta do arquivo, e é criada em
+  `operations/<uuid>/backup` por temporário exclusivo e publicação sem
+  sobrescrita. A conexão de origem usa URI `mode=ro`; `Connection.backup` lê o
+  snapshot consistente coordenado pelo próprio SQLite, incluindo commits ainda
+  presentes no WAL. A conexão de destino executa `commit()` e ambas as conexões
+  são fechadas antes da validação; depois dela, o descritor do temporário recebe
+  `fsync()` antes da publicação por hard link exclusivo. Falha de sincronização
+  impede que a cópia receba o nome definitivo.
+- Antes da transição, a cópia é aberta independentemente e passa novamente por
+  conexão URI `mode=ro`. `inspecionar_migracao()` consulta `user_version`, exige
+  rota operacional compatível e chama `validar_estrutura_versao(..., estrita=True)`,
+  que executa `PRAGMA integrity_check`, compara tabelas, colunas, índices e chaves
+  estrangeiras do contrato histórico e exige `foreign_key_check` vazio. A
+  evidência JSON canônica vincula operação, instalação, pacote/build,
+  versão/schema, nome fixo, tamanho e SHA-256; não contém tabelas, registros ou
+  caminhos do estabelecimento.
+- Só após validar arquivo e evidência o diário encadeia `BACKUP_VALIDATED` e a
+  manutenção publica o mesmo estado. Falha, interrupção, diretório pré-existente,
+  arquivo parcial ou tentativa repetida leva a estado restritivo e preserva o
+  material para análise, sem repetir, excluir ou reparar automaticamente.
+- O backup T60-C.2 é evidência pontual da atualização, sem retenção T55/T56 e sem
+  restauração T57. Migração T58, publicação de executável, rollback, recuperação
+  e retorno a `IDLE` permanecem fora desta etapa.
+
 ## Riscos e validações ainda necessários
 - Homologar em VM Windows limpa a instalação e desinstalação reais, ACLs entre
   contas, mutex entre sessões, encerramento abrupto e coexistência entre

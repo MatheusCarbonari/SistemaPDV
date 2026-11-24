@@ -1063,7 +1063,7 @@ protegida e mantém assinatura separada. Integridade, declaração e homologaç�
 não autorizam atualização coordenada: substituição de executáveis, execução T58,
 rollback, staging exclusivo, revogação e recuperação continuam posteriores.
 
-**Fundação do coordenador em revisão (T60-C.1):** serviço administrativo
+**Fundação do coordenador aprovada (T60-C.1):** serviço administrativo
 separado do caixa e do Inno adquire mutex de manutenção, revalida identidade,
 elevação, encerramento do aplicativo, versão T50 e schema T58 somente leitura.
 Uma entrada externa é copiada sem execução para staging exclusivo sob a área
@@ -1075,6 +1075,17 @@ migração, publicação, saúde, conclusão e manutenção restrita, mas não e
 essas etapas. A âncora comercial permanece vazia e bloqueia uso real antes do
 staging; chaves efêmeras são exclusivas dos testes. Atualização de executáveis,
 DDL, restauração, rollback e recuperação automática continuam fora do escopo.
+
+**Backup pré-atualização em revisão (T60-C.2):** uma entrada administrativa
+continua exclusivamente uma operação em `PACKAGE_VALIDATED`, revalidando mutex,
+identidade, diário/manutenção, ACLs e pacote assinado antes de abrir o SQLite.
+A cópia consistente usa `sqlite3.Connection.backup`, inclusive em WAL, e é
+publicada sem sobrescrita em `operations/<uuid>/backup`. Integridade, estrutura
+T58, versão, leitura independente, tamanho e SHA-256 são comprovados antes do
+evento `BACKUP_VALIDATED`; a evidência canônica não contém dados comerciais.
+Resultados parciais, órfãos ou repetidos mantêm manutenção restrita e não são
+refeitos automaticamente. Migração, restauração, rollback, troca de executável e
+retorno a `IDLE` continuam proibidos.
 
 ### T61 — Teste de performance
 **Origem:** backlog original T50.

@@ -166,6 +166,7 @@ def criar_copia_sqlite_consistente(
     try:
         _executar_backup_sqlite(origem, temporario)
         validador(temporario)
+        _sincronizar_arquivo_sqlite(temporario)
         _publicar_sem_sobrescrever(temporario, destino)
         if not destino.is_file():
             raise PublicacaoBackupError(
@@ -533,6 +534,16 @@ def _publicar_sem_sobrescrever(
     except OSError as erro:
         raise PublicacaoBackupError(
             "Não foi possível publicar o backup local com segurança."
+        ) from erro
+
+
+def _sincronizar_arquivo_sqlite(caminho: Path) -> None:
+    try:
+        with caminho.open("r+b") as arquivo:
+            os.fsync(arquivo.fileno())
+    except OSError as erro:
+        raise PublicacaoBackupError(
+            "A persistência física da cópia SQLite não pôde ser confirmada."
         ) from erro
 
 

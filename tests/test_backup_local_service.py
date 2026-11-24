@@ -96,6 +96,63 @@ def test_backup_consistente_preserva_dados_schema_e_relacionamentos(
         copia.close()
 
 
+def test_copia_sqlite_e_sincronizada_antes_da_publicacao(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    banco = tmp_path / "origem-fsync.db"
+    destino = tmp_path / "backup-fsync.sqlite3"
+    _criar_banco(banco)
+    etapas = []
+    fsync_original = backup_module.os.fsync
+    publicar_original = backup_module._publicar_sem_sobrescrever
+
+    def sincronizar(descritor):
+        etapas.append("fsync")
+        return fsync_original(descritor)
+
+    def publicar(temporario, definitivo):
+        etapas.append("publicar")
+        assert etapas.index("fsync") < etapas.index("publicar")
+        return publicar_original(temporario, definitivo)
+
+    monkeypatch.setattr(backup_module.os, "fsync", sincronizar)
+    monkeypatch.setattr(backup_module, "_publicar_sem_sobrescrever", publicar)
+
+    resultado = backup_module.criar_copia_sqlite_consistente(
+        banco,
+        destino,
+        validador=backup_module.validar_backup_sqlite,
+    )
+
+    assert resultado == destino
+    assert etapas == ["fsync", "publicar"]
+
+
+def test_falha_de_fsync_impede_publicacao_da_copia_sqlite(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    banco = tmp_path / "origem-fsync-falha.db"
+    destino = tmp_path / "backup-fsync-falha.sqlite3"
+    _criar_banco(banco)
+    monkeypatch.setattr(
+        backup_module.os,
+        "fsync",
+        lambda descritor: (_ for _ in ()).throw(OSError("falha simulada")),
+    )
+
+    with pytest.raises(PublicacaoBackupError, match="persistência física"):
+        backup_module.criar_copia_sqlite_consistente(
+            banco,
+            destino,
+            validador=backup_module.validar_backup_sqlite,
+        )
+
+    assert not destino.exists()
+    assert not tuple(tmp_path.glob("*.tmp"))
+
+
 def test_backup_inclui_commit_presente_no_wal(tmp_path) -> None:
     banco = tmp_path / "wal.db"
     _criar_banco(banco, codigo="201")
