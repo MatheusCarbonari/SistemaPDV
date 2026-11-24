@@ -722,6 +722,70 @@ Binário Windows empacotado, arquivos de dados fora da instalação; instalador 
   rotação de chaves, revogação, assinatura de código Authenticode e homologação
   do pacote numa VM Windows limpa e offline.
 
+## Fundação do coordenador de atualização — T60-C.1
+
+- O coordenador é um serviço administrativo independente, não chamado pela
+  abertura normal do caixa nem pelo Inno Setup. O PyInstaller o inclui de forma
+  inerte para integração posterior. Exige Administrador elevado, instalação
+  comercial revalidada, mutex global de manutenção não abandonado, estado
+  `IDLE` e todas as instâncias operacionais encerradas.
+- A versão de origem vem do contrato T50 embutido no executável corrente. A
+  versão do schema vem de `inspecionar_migracao()` em conexão somente leitura,
+  com validação estrutural T58. O chamador não fornece nem infere esses valores.
+- O pacote externo nunca é verificado in-place como evidência definitiva. Ele é
+  copiado sem execução para
+  `administrative/update-coordinator/operations/<operation_id>/staging`, fora de
+  `data`, `config` e `%ProgramFiles%`. A cópia exige staging vazio, recusa links,
+  junctions, reparse points, hard links e nomes ambíguos, compara identidade e
+  SHA-256 antes/depois e repete o inventário da origem. Somente a cópia protegida
+  passa pelo verificador assinado T60-B.4.
+- O estado persistente segue a sequência `PREPARING` → `PACKAGE_STAGED` →
+  `PACKAGE_VALIDATING` → `PACKAGE_VALIDATED` → `BACKUP_VALIDATED` →
+  `MIGRATION_COMPLETED` → `APPLICATION_PUBLISHED` → `HEALTH_VALIDATED` →
+  `COMPLETED`. De cada etapa mutável existe transição para
+  `RESTRICTED_MAINTENANCE`. O T60-C.1 implementa somente as quatro primeiras e,
+  mesmo após sucesso, mantém a instalação bloqueada em `PACKAGE_VALIDATED`.
+- Cada transição implementada cria evento JSON canônico imutável, numerado e
+  encadeado por SHA-256; `state.json` aponta para o último evento. Identidade,
+  operação, ambiente, versão/schema de origem, pacote/build verificados,
+  validação e código técnico seguro de falha são registrados sem caminhos ou
+  segredos. Evento ausente, estado divergente, corrupção, link ou interrupção
+  mantém o estado de manutenção não `IDLE` e exige inspeção administrativa.
+- Antes de criar o diário ou copiar o pacote, o coordenador lê as DACLs NTFS da
+  árvore administrativa. A raiz deve ter herança protegida; em todos os níveis,
+  ACEs explícitas e herdadas são avaliadas. SYSTEM e Administradores devem ter
+  controle total, Operadores conservam somente leitura/execução e qualquer
+  escrita ou controle concedido a outro principal bloqueia a preparação. Falha
+  na inspeção também bloqueia; o coordenador nunca corrige ACLs automaticamente.
+  O proprietário também é obtido do descritor NTFS e deve ser SYSTEM ou o grupo
+  BUILTIN\Administrators. Proprietário operacional, desconhecido ou não
+  comprovável é recusado. Direitos especiais de alteração de DACL/proprietário
+  e direitos genéricos de escrita/controle integram a mesma avaliação.
+- A inspeção do diário não usa o encadeamento SHA-256 como prova semântica. Ela
+  também exige início em `PREPARING`, `previous_state` exato, transições da
+  máquina de estados, nenhum evento após estado terminal e invariância de
+  instalação, ambiente, versões de origem, schema e identificadores do pacote.
+  Eventos com estrutura ou tipos divergentes são recusados mesmo com hashes
+  internamente recalculados.
+- Se `operations` já contém histórico, uma nova tentativa não recebe a identidade
+  da operação antiga. Um único diretório com UUID canônico, árvore protegida e
+  diário integralmente válido permite recuperar somente o UUID e o último estado
+  já registrados; o bloqueio de manutenção referencia esses valores sem criar
+  evento. Diretórios órfãos, múltiplos ou inconsistentes geram bloqueio ambíguo
+  sem `operation_id` ou `coordinator_state`. Nenhum histórico é apagado,
+  sobrescrito, completado ou reparado automaticamente.
+- Protocolos tipados reservam provedores futuros de backup consistente,
+  executor T58 isolado, publicação da aplicação, verificação de saúde e
+  recuperação administrativa. O próximo estágio só poderá chamá-los após
+  revalidar diário, pacote no staging, mutex, backup e compatibilidade; não pode
+  herdar autorização de rota vazia. Nenhuma dessas interfaces é executada agora.
+- Com a âncora comercial vazia, a preparação real é recusada antes de criar
+  staging ou alterar manutenção. Testes isolados substituem a âncora somente em
+  memória e usam chaves efêmeras. O pacote não pode fornecer ou alterar a âncora.
+  A inspeção automatizada considera ACLs herdadas e explícitas, mas sua eficácia
+  entre contas reais, mutex entre sessões, interrupção abrupta e staging em
+  mídia real ainda exigem homologação numa VM Windows limpa.
+
 ## Riscos e validações ainda necessários
 - Homologar em VM Windows limpa a instalação e desinstalação reais, ACLs entre
   contas, mutex entre sessões, encerramento abrupto e coexistência entre

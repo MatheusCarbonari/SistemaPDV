@@ -128,6 +128,15 @@ class ResultadoVerificacaoPacote:
     atualizacao_coordenada_autorizada: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _ArquivoPacoteExterno:
+    caminho: Path
+    relativo: str
+    tamanho: int
+    sha256: str
+    identidade: tuple[int, int, int, int, int]
+
+
 def serializar_json_canonico(documento: object) -> bytes:
     """Serializa sem espaços, NaN ou ordenação dependente do produtor."""
     try:
@@ -242,6 +251,47 @@ def validar_conteudo_manifesto_nao_confiavel(
     _validar_inventario(raiz, manifesto)
     _validar_relatorio_build(raiz, manifesto)
     return manifesto
+
+
+def copiar_pacote_externo_para_staging(
+    raiz_origem: str | Path,
+    raiz_staging: str | Path,
+) -> tuple[str, ...]:
+    """Copia entrada hostil para staging vazio sem seguir redirecionamentos."""
+    origem = _validar_raiz(raiz_origem)
+    staging = _validar_raiz(raiz_staging)
+    try:
+        staging.relative_to(origem)
+    except ValueError:
+        pass
+    else:
+        raise IntegridadePacoteError("O staging não pode ficar dentro do pacote.")
+    try:
+        if any(staging.iterdir()):
+            raise OSError
+    except OSError as erro:
+        raise IntegridadePacoteError("O staging deve estar integralmente vazio.") from erro
+
+    antes = _snapshot_pacote_externo(origem)
+    for item in antes:
+        destino = staging / PurePosixPath(item.relativo)
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        _exigir_entrada_regular(destino.parent, diretorio=True)
+        _copiar_arquivo_externo_verificado(item, destino)
+
+    depois = _snapshot_pacote_externo(origem)
+    if antes != depois:
+        raise IntegridadePacoteError(
+            "O pacote externo foi alterado durante a preparação."
+        )
+    copiado = _snapshot_pacote_externo(staging)
+    if tuple(
+        (item.relativo, item.tamanho, item.sha256) for item in antes
+    ) != tuple(
+        (item.relativo, item.tamanho, item.sha256) for item in copiado
+    ):
+        raise IntegridadePacoteError("A cópia em staging não corresponde à origem.")
+    return tuple(item.relativo for item in copiado)
 
 
 def verificar_pacote_assinado(
@@ -591,6 +641,77 @@ def _inventariar_arquivos(raiz: Path) -> list[dict]:
     if not itens:
         raise IntegridadePacoteError("O pacote não contém arquivos distribuídos.")
     return sorted(itens, key=lambda item: item["path"].casefold())
+
+
+def _snapshot_pacote_externo(raiz: Path) -> tuple[_ArquivoPacoteExterno, ...]:
+    itens = []
+    identidades = set()
+    for caminho in _percorrer_sem_redirecionamentos(raiz):
+        relativo = _normalizar_caminho_relativo(
+            caminho.relative_to(raiz).as_posix()
+        )
+        identidade_windows = relativo.casefold()
+        if identidade_windows in identidades:
+            raise IntegridadePacoteError(
+                "O pacote contém caminhos duplicados no Windows."
+            )
+        identidades.add(identidade_windows)
+        estado = _exigir_entrada_regular(caminho, diretorio=False)
+        itens.append(
+            _ArquivoPacoteExterno(
+                caminho,
+                relativo,
+                estado.st_size,
+                _calcular_sha256(caminho),
+                _identidade_entrada(estado),
+            )
+        )
+        if len(itens) > MAXIMO_ARQUIVOS + len(_METADADOS_RESERVADOS):
+            raise IntegridadePacoteError("O pacote excede o limite de arquivos.")
+    if not itens:
+        raise IntegridadePacoteError("O pacote externo está vazio.")
+    return tuple(sorted(itens, key=lambda item: item.relativo.casefold()))
+
+
+def _copiar_arquivo_externo_verificado(
+    origem: _ArquivoPacoteExterno,
+    destino: Path,
+) -> None:
+    temporario = destino.with_name(f".{destino.name}.copying")
+    if destino.exists() or temporario.exists():
+        raise IntegridadePacoteError("O staging não permite sobrescrita.")
+    resumo = hashlib.sha256()
+    try:
+        estado_antes = _exigir_entrada_regular(origem.caminho, diretorio=False)
+        with origem.caminho.open("rb") as arquivo_origem, temporario.open(
+            "xb"
+        ) as arquivo_destino:
+            while bloco := arquivo_origem.read(TAMANHO_BLOCO_HASH):
+                arquivo_destino.write(bloco)
+                resumo.update(bloco)
+            arquivo_destino.flush()
+            os.fsync(arquivo_destino.fileno())
+        estado_depois = _exigir_entrada_regular(origem.caminho, diretorio=False)
+        if (
+            _identidade_entrada(estado_antes) != origem.identidade
+            or _identidade_entrada(estado_depois) != origem.identidade
+            or resumo.hexdigest() != origem.sha256
+        ):
+            raise IntegridadePacoteError(
+                "O pacote externo foi alterado durante a cópia."
+            )
+        os.link(temporario, destino)
+    except FileExistsError as erro:
+        raise IntegridadePacoteError("O staging não permite sobrescrita.") from erro
+    except OSError as erro:
+        raise IntegridadePacoteError(
+            "Um arquivo externo não pôde ser copiado com segurança."
+        ) from erro
+    finally:
+        try:
+            temporario.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _percorrer_sem_redirecionamentos(raiz: Path):

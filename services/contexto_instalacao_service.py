@@ -410,6 +410,61 @@ def verificar_estado_manutencao(contexto: ContextoInstalacao) -> None:
         )
 
 
+def validar_contexto_comercial_para_manutencao(
+    contexto: ContextoInstalacao,
+) -> None:
+    """Revalida identidade protegida e exige manutenção livre."""
+    validar_identidade_comercial_para_manutencao(contexto)
+    verificar_estado_manutencao(contexto)
+
+
+def validar_identidade_comercial_para_manutencao(
+    contexto: ContextoInstalacao,
+) -> None:
+    """Revalida a identidade comercial sem interpretar o estado operacional."""
+    ambiente_id = _IDENTIDADES_AMBIENTE.get(contexto.ambiente)
+    if (
+        not contexto.comercial
+        or contexto.produto_id != PRODUTO_ID
+        or ambiente_id is None
+        or contexto.ambiente_id != ambiente_id
+        or contexto.instalacao_id is None
+    ):
+        raise IdentidadeInstalacaoDivergenteError(
+            "O contexto não identifica uma instalação comercial confiável."
+        )
+    raiz = contexto.caminhos.raiz_ambiente
+    administrativo = raiz / "administrative"
+    manutencao = raiz / "maintenance"
+    dados = raiz / "data"
+    caminhos_esperados = (
+        (contexto.caminhos.dados, dados),
+        (contexto.caminhos.banco, dados / NOME_ARQUIVO_BANCO),
+        (contexto.caminhos.logs, raiz / "logs"),
+        (contexto.caminhos.configuracao, raiz / "config"),
+        (contexto.caminhos.administrativo, administrativo),
+        (
+            contexto.caminhos.descritor_identidade,
+            administrativo / NOME_ARQUIVO_IDENTIDADE,
+        ),
+        (contexto.caminhos.manifestos, administrativo / "manifests"),
+        (contexto.caminhos.manutencao, manutencao),
+        (
+            contexto.caminhos.estado_manutencao,
+            manutencao / NOME_ARQUIVO_ESTADO_MANUTENCAO,
+        ),
+    )
+    if any(
+        not _caminhos_equivalentes(observado, esperado)
+        for observado, esperado in caminhos_esperados
+    ):
+        raise IdentidadeInstalacaoDivergenteError(
+            "Os caminhos da instalação comercial são divergentes."
+        )
+    _normalizar_uuid(contexto.instalacao_id, "instalação")
+    _validar_descritor_identidade(contexto)
+
+
 def obter_contrato_acl(contexto: ContextoInstalacao) -> ContratoAclInstalacao:
     if not contexto.comercial:
         return ContratoAclInstalacao(GRUPO_OPERADORES, (), (), ())

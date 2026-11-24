@@ -1063,6 +1063,19 @@ protegida e mantém assinatura separada. Integridade, declaração e homologaç�
 não autorizam atualização coordenada: substituição de executáveis, execução T58,
 rollback, staging exclusivo, revogação e recuperação continuam posteriores.
 
+**Fundação do coordenador em revisão (T60-C.1):** serviço administrativo
+separado do caixa e do Inno adquire mutex de manutenção, revalida identidade,
+elevação, encerramento do aplicativo, versão T50 e schema T58 somente leitura.
+Uma entrada externa é copiada sem execução para staging exclusivo sob a área
+administrativa, com comparação da origem antes/depois; somente essa cópia é
+verificada pelo contrato assinado T60-B.4. Eventos imutáveis encadeados e estado
+corrente registram transições de `PREPARING` até `PACKAGE_VALIDATED`, mantendo o
+runtime bloqueado inclusive após preparação válida. O modelo reserva backup,
+migração, publicação, saúde, conclusão e manutenção restrita, mas não executa
+essas etapas. A âncora comercial permanece vazia e bloqueia uso real antes do
+staging; chaves efêmeras são exclusivas dos testes. Atualização de executáveis,
+DDL, restauração, rollback e recuperação automática continuam fora do escopo.
+
 ### T61 — Teste de performance
 **Origem:** backlog original T50.
 **Entrega verificável:** Medições repetidas, limites e gargalos no hardware real.

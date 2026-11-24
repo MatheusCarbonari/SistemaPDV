@@ -9,7 +9,10 @@ analysis = Analysis(
     pathex=[str(stage)],
     binaries=[],
     datas=[],
-    hiddenimports=["services.manifesto_pacote_service"],
+    hiddenimports=[
+        "services.coordenador_atualizacao_service",
+        "services.manifesto_pacote_service",
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -210,7 +210,8 @@ def test_configuracao_define_onedir_grafico_sem_dados_adicionados() -> None:
     assert 'name="Sistema-PDV"' in spec
     assert "console=False" in spec
     assert "datas=[]" in spec
-    assert 'hiddenimports=["services.manifesto_pacote_service"]' in spec
+    assert '"services.coordenador_atualizacao_service"' in spec
+    assert '"services.manifesto_pacote_service"' in spec
     assert "exclude_binaries=True" in spec
 
     roteiro = (RAIZ_PROJETO / "scripts" / "build_windows.ps1").read_text(

@@ -408,6 +408,25 @@
   de homologação e presença de migrações; assinatura e integridade válidas não
   autorizam atualização, migração ou substituição de executável. O futuro
   coordenador deverá acrescentar estado, exclusividade e decisão operacional.
+- **DEC-064** — A atualização coordenada inicia no T60-C.1 com um serviço
+  administrativo separado do caixa e do Inno. Ele adquire o mutex de manutenção,
+  revalida identidade, aplicativo encerrado, versão T50 e schema por inspeção T58
+  somente leitura; copia a entrada hostil para staging herdado da área
+  administrativa e verifica exclusivamente essa cópia. O diário encadeado e o
+  estado de manutenção tornam qualquer operação iniciada fail-closed. Esta etapa
+  termina no máximo em `PACKAGE_VALIDATED`, sem voltar a `IDLE`; backup, migração,
+  publicação, saúde, conclusão e recuperação possuem estados e interfaces, mas
+  não são executados. A âncora comercial continua vazia, portanto uma execução
+  real é recusada antes do staging. Chaves efêmeras existem somente em testes.
+  A segurança do staging depende ainda de comprovação efetiva das DACLs NTFS:
+  SYSTEM e Administradores mantêm controle total, Operadores não recebem
+  escrita administrativa e nenhuma identidade adicional pode escrever ou
+  controlar a árvore; o proprietário deve ser SYSTEM ou BUILTIN\Administrators.
+  O diário só é aceito se, além dos hashes, toda a sequência respeitar a máquina
+  de estados e mantiver invariantes as identidades técnicas. Ao encontrar
+  histórico anterior, o coordenador só reutiliza UUID e estado comprovados por
+  um único diário válido; ambiguidades bloqueiam sem fabricar identidade ou
+  transição e sem alterar os arquivos históricos.
 
 ## Decisões que exigem cuidado
 - O código do produto pode ser alterado somente sem itens na venda em andamento;
