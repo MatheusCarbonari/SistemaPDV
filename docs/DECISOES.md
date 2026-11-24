@@ -456,6 +456,18 @@
   reautentica assinatura, inventário e compatibilidade do staging. A conclusão
   sem migração reconhece exclusivamente a política
   `T60-SEM-MIGRACAO-V1`; outro identificador é recusado mesmo se assinado.
+- **DEC-067** — O pré-requisito T60-C.4A substitui a instalação plana do onedir
+  por um shell estável em `%ProgramFiles%`: launcher na raiz, payload completo
+  em `versions/<version_id>`, seletor canônico `active-version.json` e host
+  mínimo em `maintenance`. Registro e atalhos continuam apontando somente para
+  o launcher. O seletor é criado pelo instalador sob ACL administrativa e
+  vincula produto, ambiente, instalação, pacote, build e um inventário SHA-256
+  protegido; launcher e payload recusam caminhos externos, versão divergente,
+  links, reparse points, arquivos ausentes ou extras e manutenção não livre.
+  O host independente não publica operação privilegiada nesta etapa. Não há
+  troca de versão, conversão de layout plano, rollback, migração de banco ou
+  recuperação automática; reinstalação e reparo continuam recusados pelo
+  preflight quando existe identidade ou árvore anterior.
 
 ## Decisões que exigem cuidado
 - O código do produto pode ser alterado somente sem itens na venda em andamento;

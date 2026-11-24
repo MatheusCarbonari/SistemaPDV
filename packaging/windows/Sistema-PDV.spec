@@ -49,3 +49,59 @@ distribution = COLLECT(
     upx_exclude=[],
     name="Sistema-PDV",
 )
+
+launcher_analysis = Analysis(
+    [str(stage / "launcher.py")],
+    pathex=[str(stage)],
+    binaries=[],
+    datas=[],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["PySide6", "_pytest", "pytest", "pytestqt"],
+    noarchive=False,
+    optimize=0,
+)
+launcher_pyz = PYZ(launcher_analysis.pure)
+launcher = EXE(
+    launcher_pyz,
+    launcher_analysis.scripts,
+    launcher_analysis.binaries,
+    launcher_analysis.datas,
+    [],
+    name="Sistema-PDV-Launcher",
+    console=False,
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+)
+
+maintenance_analysis = Analysis(
+    [str(stage / "maintenance_host.py")],
+    pathex=[str(stage)],
+    binaries=[],
+    datas=[],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["PySide6", "_pytest", "pytest", "pytestqt"],
+    noarchive=False,
+    optimize=0,
+)
+maintenance_pyz = PYZ(maintenance_analysis.pure)
+maintenance = EXE(
+    maintenance_pyz,
+    maintenance_analysis.scripts,
+    maintenance_analysis.binaries,
+    maintenance_analysis.datas,
+    [],
+    name="Sistema-PDV-Maintenance",
+    console=False,
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+)

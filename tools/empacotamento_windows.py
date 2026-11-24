@@ -200,7 +200,11 @@ def _substituir_diretorio(origem: Path, destino: Path) -> None:
 
 def listar_fontes_runtime(raiz_projeto: Path) -> tuple[Path, ...]:
     raiz = raiz_projeto.resolve(strict=True)
-    arquivos = [raiz / "main.py"]
+    arquivos = [
+        raiz / "main.py",
+        raiz / "launcher.py",
+        raiz / "maintenance_host.py",
+    ]
     for nome_diretorio in DIRETORIOS_RUNTIME:
         diretorio = raiz / nome_diretorio
         if not diretorio.is_dir():

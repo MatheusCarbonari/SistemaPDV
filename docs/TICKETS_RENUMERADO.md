@@ -1108,6 +1108,16 @@ assinada.
 Publicação de executável, restauração, recuperação automática, retenção e
 retorno a `IDLE` permanecem fora do escopo.
 
+**Pré-requisito de publicação em revisão (T60-C.4A):** a instalação Windows
+passa a usar launcher estável, seletor canônico protegido, payload T59 onedir em
+diretório versionado e host administrativo mínimo fora da versão ativa. O
+inventário inicial cobre todos os arquivos por tamanho e SHA-256; Inno o
+revalida antes de criar o seletor. Launcher e payload falham fechados diante de
+identidade, manutenção, caminho, link, reparse point, versão ou inventário
+divergente. Registro e atalhos permanecem no launcher. O host não oferece ação
+mutável e o ticket não implementa troca de versão, atualização de layout plano,
+migração, restauração, rollback, recuperação ou publicação do T60-C.4.
+
 ### T61 — Teste de performance
 **Origem:** backlog original T50.
 **Entrega verificável:** Medições repetidas, limites e gargalos no hardware real.

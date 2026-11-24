@@ -16,6 +16,16 @@ param(
     [string]$ProgramDataRoot,
     [Parameter(Mandatory = $true)]
     [string]$AppId,
+    [Parameter(Mandatory = $true)]
+    [string]$VersionId,
+    [Parameter(Mandatory = $true)]
+    [string]$ApplicationVersion,
+    [Parameter(Mandatory = $true)]
+    [string]$BuildId,
+    [Parameter(Mandatory = $true)]
+    [string]$PackageId,
+    [Parameter(Mandatory = $true)]
+    [string]$IntegritySha256,
     [string]$InstallationId,
     [string]$InstallationIdFile,
     [switch]$MutexOwnedByInstaller
@@ -45,6 +55,17 @@ function Assert-ContractArguments {
         if ($path -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\)') {
             throw "Os caminhos administrativos devem ser absolutos."
         }
+    }
+    foreach ($identifier in @($ApplicationVersion, $BuildId, $PackageId)) {
+        if ($identifier -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') {
+            throw "O layout versionado contém um identificador inválido."
+        }
+    }
+    if ($VersionId -cnotmatch '\Av1-[a-z2-7]{5,204}\z') {
+        throw "O identificador codificado da versão é inválido."
+    }
+    if ($IntegritySha256 -notmatch '^[0-9a-f]{64}$') {
+        throw "A referência de integridade do payload é inválida."
     }
 }
 
@@ -136,12 +157,27 @@ function Assert-NoProcessRunning {
         throw "Não foi possível verificar os processos do Sistema-PDV."
     }
     foreach ($process in $processes) {
+        $processPath = if ($process.ExecutablePath) {
+            [IO.Path]::GetFullPath($process.ExecutablePath)
+        }
+        else {
+            $null
+        }
+        $versionsPrefix = (
+            [IO.Path]::GetFullPath((Join-Path $InstallRoot "versions"))
+        ).TrimEnd('\') + '\'
         if (
-            $process.ExecutablePath -and
-            [string]::Equals(
-                [IO.Path]::GetFullPath($process.ExecutablePath),
-                [IO.Path]::GetFullPath($ExecutablePath),
-                [StringComparison]::OrdinalIgnoreCase
+            $processPath -and
+            (
+                [string]::Equals(
+                    $processPath,
+                    [IO.Path]::GetFullPath($ExecutablePath),
+                    [StringComparison]::OrdinalIgnoreCase
+                ) -or
+                $processPath.StartsWith(
+                    $versionsPrefix,
+                    [StringComparison]::OrdinalIgnoreCase
+                )
             )
         ) {
             throw "O executável desta instalação ainda está em execução."
@@ -356,6 +392,244 @@ function Replace-Utf8Json([string]$path, $document) {
     }
 }
 
+function Write-NewCanonicalJson([string]$path, $document) {
+    $temporary = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $content = ($document | ConvertTo-Json -Compress -Depth 8) + "`n"
+        [IO.File]::WriteAllText($temporary, $content, $Utf8NoBom)
+        [IO.File]::Move($temporary, $path)
+    }
+    finally {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Assert-RegularEntry([string]$path, [bool]$directory) {
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if ([bool]$item.PSIsContainer -ne $directory) {
+        throw "O layout contém uma entrada de tipo inesperado."
+    }
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "O layout contém link ou redirecionamento não permitido."
+    }
+    return $item
+}
+
+function Initialize-PayloadFileReader {
+    if ("SistemaPdv.Provisioning.PayloadFileReader" -as [type]) {
+        return
+    }
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using FILETIME = System.Runtime.InteropServices.ComTypes.FILETIME;
+
+namespace SistemaPdv.Provisioning
+{
+    public static class PayloadFileReader
+    {
+        private const uint GenericRead = 0x80000000;
+        private const uint OpenExisting = 3;
+        private const uint OpenReparsePoint = 0x00200000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileInformation
+        {
+            public FileAttributes Attributes;
+            public FILETIME CreationTime;
+            public FILETIME LastAccessTime;
+            public FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true,
+            SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access,
+            FileShare share, IntPtr securityAttributes, uint disposition,
+            uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle,
+            out FileInformation information);
+
+        public static FileStream OpenSingleLinkFile(string path)
+        {
+            SafeFileHandle handle = CreateFileW(path, GenericRead, FileShare.Read,
+                IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
+            try
+            {
+                FileInformation information;
+                if (handle.IsInvalid || !GetFileInformationByHandle(handle, out information))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                const FileAttributes incompatible = FileAttributes.Directory |
+                    FileAttributes.ReparsePoint | FileAttributes.Device;
+                if ((information.Attributes & incompatible) != 0)
+                    throw new IOException("Tipo de arquivo incompativel no payload.");
+                if (information.NumberOfLinks != 1)
+                    throw new IOException("O arquivo do payload deve ter exatamente um vinculo fisico.");
+
+                return new FileStream(handle, FileAccess.Read);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+    }
+}
+'@
+}
+
+function Assert-PayloadIntegrity {
+    $versions = Join-Path $InstallRoot "versions"
+    $payload = Join-Path $versions $VersionId
+    $maintenance = Join-Path $InstallRoot "maintenance"
+    $integrityDirectory = Join-Path $maintenance "integrity"
+    $integrityPath = Join-Path $integrityDirectory "$VersionId.json"
+    $null = Assert-RegularEntry $InstallRoot $true
+    $null = Assert-RegularEntry $versions $true
+    $null = Assert-RegularEntry $payload $true
+    $null = Assert-RegularEntry $maintenance $true
+    $null = Assert-RegularEntry $integrityDirectory $true
+    $null = Assert-RegularEntry $integrityPath $false
+    Initialize-PayloadFileReader
+    $inventoryStream = [SistemaPdv.Provisioning.PayloadFileReader]::OpenSingleLinkFile(
+        $integrityPath
+    )
+    try {
+        $observedIntegrity = (
+            Get-FileHash -InputStream $inventoryStream -Algorithm SHA256 -ErrorAction Stop
+        ).Hash.ToLowerInvariant()
+        if ($observedIntegrity -cne $IntegritySha256) {
+            throw "A referência protegida de integridade diverge."
+        }
+        $inventoryStream.Position = 0
+        $reader = [IO.StreamReader]::new($inventoryStream)
+        try {
+            $document = ConvertFrom-Json -InputObject ($reader.ReadToEnd()) -ErrorAction Stop
+        }
+        finally {
+            $reader.Dispose()
+        }
+    }
+    finally {
+        $inventoryStream.Dispose()
+    }
+    $properties = @($document.PSObject.Properties.Name | Sort-Object)
+    $expectedProperties = @(
+        "application_version", "build_id", "contract_version", "files", "package_id",
+        "product_id", "version_id"
+    )
+    if (
+        (Compare-Object $properties $expectedProperties) -or
+        $document.contract_version -ne 1 -or
+        $document.product_id -ne $ProductId -or
+        $document.version_id -cne $VersionId -or
+        $document.application_version -cne $ApplicationVersion -or
+        $document.build_id -cne $BuildId -or
+        $document.package_id -cne $PackageId -or
+        -not $document.files
+    ) {
+        throw "O contrato de integridade do payload é divergente."
+    }
+    $declared = @{}
+    $expectedDirectories = @{}
+    foreach ($file in $document.files) {
+        $fileProperties = @($file.PSObject.Properties.Name | Sort-Object)
+        if (
+            (Compare-Object $fileProperties @("path", "sha256", "size")) -or
+            $file.path -notmatch '^[^:\\]+(?:/[^:\\]+)*$' -or
+            $file.sha256 -notmatch '^[0-9a-f]{64}$' -or
+            $declared.ContainsKey($file.path.ToLowerInvariant())
+        ) {
+            throw "O inventário do payload é estruturalmente inválido."
+        }
+        $parts = $file.path.Split('/')
+        if ($parts -contains "" -or $parts -contains "." -or $parts -contains "..") {
+            throw "O inventário do payload contém caminho incompatível."
+        }
+        $directory = ""
+        for ($index = 0; $index -lt ($parts.Length - 1); $index++) {
+            if ($directory) { $directory += "/" }
+            $directory += $parts[$index]
+            if (
+                $expectedDirectories.ContainsKey($directory) -and
+                $expectedDirectories[$directory] -cne $directory
+            ) {
+                throw "O inventário do payload contém diretórios ambíguos."
+            }
+            $expectedDirectories[$directory] = $directory
+        }
+        $declared[$file.path.ToLowerInvariant()] = $file
+    }
+    $observed = @{}
+    $payloadPrefix = [IO.Path]::GetFullPath($payload).TrimEnd('\') + '\'
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($payload)
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        $null = Assert-RegularEntry $directory $true
+        foreach ($entry in Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop) {
+            $fullName = [IO.Path]::GetFullPath($entry.FullName)
+            if (-not $fullName.StartsWith(
+                $payloadPrefix,
+                [StringComparison]::OrdinalIgnoreCase
+            )) {
+                throw "O payload contém caminho fora da versão instalada."
+            }
+            $entry = Assert-RegularEntry $fullName $entry.PSIsContainer
+            $relative = $fullName.Substring($payloadPrefix.Length).Replace('\', '/')
+            if ($entry.PSIsContainer) {
+                if ($expectedDirectories[$relative] -cne $relative) {
+                    throw "O payload contém diretório inesperado ou incompatível."
+                }
+                $expectedDirectories.Remove($relative)
+                $pending.Push($fullName)
+                continue
+            }
+            $key = $relative.ToLowerInvariant()
+            if (
+                $observed.ContainsKey($key) -or
+                -not $declared.ContainsKey($key) -or
+                $declared[$key].path -cne $relative
+            ) {
+                throw "O payload contém arquivo inesperado ou incompatível."
+            }
+            $expected = $declared[$key]
+            $stream = [SistemaPdv.Provisioning.PayloadFileReader]::OpenSingleLinkFile($fullName)
+            try {
+                $hash = (
+                    Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop
+                ).Hash.ToLowerInvariant()
+                if ($stream.Length -ne [long]$expected.size -or $hash -cne $expected.sha256) {
+                    throw "O payload diverge do inventário protegido."
+                }
+            }
+            finally {
+                $stream.Dispose()
+            }
+            $observed[$key] = $true
+        }
+    }
+    if ($declared.Count -ne $observed.Count -or $expectedDirectories.Count -ne 0) {
+        throw "O payload contém arquivos ausentes ou inesperados."
+    }
+    if (-not $observed.ContainsKey("sistema-pdv.exe")) {
+        throw "O executável do payload versionado está ausente."
+    }
+}
+
 function New-MaintenanceDocument([string]$installation, [string]$status) {
     return [ordered]@{
         contract_version = 1
@@ -452,8 +726,35 @@ function Complete-Provisioning {
     if (-not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
         throw "O executável principal não foi instalado."
     }
-    Assert-RegistryIdentity $InstallationId
     $operatorsSid = Get-OperatorsSid $false
+    Set-DirectoryContract $InstallRoot $operatorsSid "ReadAndExecute"
+    Set-DirectoryContract (
+        Join-Path $InstallRoot "versions"
+    ) $operatorsSid "ReadAndExecute"
+    Set-DirectoryContract (
+        Join-Path (Join-Path $InstallRoot "versions") $VersionId
+    ) $operatorsSid "ReadAndExecute"
+    Set-DirectoryContract (
+        Join-Path $InstallRoot "maintenance"
+    ) $operatorsSid "ReadAndExecute"
+    Set-DirectoryContract (
+        Join-Path $InstallRoot "maintenance\integrity"
+    ) $operatorsSid "ReadAndExecute"
+    Assert-PayloadIntegrity
+    Assert-RegistryIdentity $InstallationId
+    Assert-DirectoryContract $InstallRoot $operatorsSid "ReadAndExecute" $false
+    Assert-DirectoryContract (
+        Join-Path $InstallRoot "versions"
+    ) $operatorsSid "ReadAndExecute" $false
+    Assert-DirectoryContract (
+        Join-Path (Join-Path $InstallRoot "versions") $VersionId
+    ) $operatorsSid "ReadAndExecute" $false
+    Assert-DirectoryContract (
+        Join-Path $InstallRoot "maintenance"
+    ) $operatorsSid "ReadAndExecute" $false
+    Assert-DirectoryContract (
+        Join-Path $InstallRoot "maintenance\integrity"
+    ) $operatorsSid "ReadAndExecute" $false
     Assert-DirectoryContract (
         Join-Path $ProgramDataRoot "data"
     ) $operatorsSid "Modify" $true
@@ -489,6 +790,27 @@ function Complete-Provisioning {
         executable_path = [IO.Path]::GetFullPath($ExecutablePath)
     }
     Write-NewUtf8Json $descriptorPath $descriptor
+
+    $selectorPath = Join-Path $InstallRoot "active-version.json"
+    if (Test-Path -LiteralPath $selectorPath) {
+        throw "O seletor ativo existente não pode ser sobrescrito."
+    }
+    $selector = [ordered]@{
+        application_version = $ApplicationVersion
+        build_id = $BuildId
+        contract_version = 1
+        environment = $Environment
+        environment_id = $EnvironmentId
+        executable_path = "versions/$VersionId/Sistema-PDV.exe"
+        installation_id = $InstallationId
+        integrity_path = "maintenance/integrity/$VersionId.json"
+        integrity_sha256 = $IntegritySha256
+        package_id = $PackageId
+        payload_path = "versions/$VersionId"
+        product_id = $ProductId
+        version_id = $VersionId
+    }
+    Write-NewCanonicalJson $selectorPath $selector
 
     $statePath = Join-Path (
         Join-Path $ProgramDataRoot "maintenance"

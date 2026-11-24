@@ -86,6 +86,7 @@ class ContextoInstalacao:
     caminho_executavel: Path
     raiz_instalacao: Path
     caminhos: CaminhosInstalacao
+    caminho_inicializacao: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,13 +219,13 @@ def resolver_contexto_instalacao(
     registros = tuple(
         registro
         for registro in provedor.listar_instalacoes()
-        if _caminhos_equivalentes(registro.caminho_executavel, executavel)
+        if _registro_corresponde_processo(registro, executavel)
     )
     if len(registros) != 1:
         raise IdentidadeInstalacaoAusenteError(
             "A execução comercial não possui uma identidade administrativa única."
         )
-    return _validar_contexto_comercial(
+    contexto = _validar_contexto_comercial(
         registros[0],
         executavel,
         (
@@ -244,6 +245,29 @@ def resolver_contexto_instalacao(
             )
         ),
     )
+    if not _caminhos_equivalentes(
+        contexto.caminho_executavel,
+        contexto.caminho_inicializacao or contexto.caminho_executavel,
+    ):
+        from services.layout_publicavel_service import (
+            LayoutPublicavelError,
+            validar_seletor_ativo,
+        )
+
+        try:
+            validar_seletor_ativo(
+                contexto.raiz_instalacao,
+                produto_id=contexto.produto_id,
+                ambiente=contexto.ambiente.value,
+                ambiente_id=contexto.ambiente_id,
+                instalacao_id=contexto.instalacao_id or "",
+                executavel_esperado=contexto.caminho_executavel,
+            )
+        except LayoutPublicavelError as erro:
+            raise IdentidadeInstalacaoDivergenteError(
+                "O payload comercial não corresponde à versão ativa protegida."
+            ) from erro
+    return contexto
 
 
 def _criar_contexto_desenvolvimento(
@@ -276,6 +300,7 @@ def _criar_contexto_desenvolvimento(
         instalacao_id=None,
         comercial=False,
         caminho_executavel=executavel,
+        caminho_inicializacao=executavel,
         raiz_instalacao=raiz,
         caminhos=caminhos,
     )
@@ -304,9 +329,11 @@ def _validar_contexto_comercial(
         )
     instalacao_id = _normalizar_uuid(registro.instalacao_id, "instalação")
     raiz_instalacao = Path(registro.raiz_instalacao).resolve(strict=False)
+    caminho_inicializacao = Path(registro.caminho_executavel).resolve(strict=False)
     if (
         not raiz_instalacao.is_absolute()
         or not _esta_sob_raiz(executavel, raiz_instalacao)
+        or not _esta_sob_raiz(caminho_inicializacao, raiz_instalacao)
         or not _esta_sob_raiz(
             raiz_instalacao,
             program_files.resolve(strict=False),
@@ -343,6 +370,7 @@ def _validar_contexto_comercial(
         instalacao_id=instalacao_id,
         comercial=True,
         caminho_executavel=executavel,
+        caminho_inicializacao=caminho_inicializacao,
         raiz_instalacao=raiz_instalacao,
         caminhos=caminhos,
     )
@@ -377,7 +405,7 @@ def _validar_descritor_identidade(contexto: ContextoInstalacao) -> None:
         )
         or not _caminhos_equivalentes(
             documento.get("executable_path", ""),
-            contexto.caminho_executavel,
+            contexto.caminho_inicializacao or contexto.caminho_executavel,
         )
     )
     if identidade_divergente:
@@ -528,6 +556,25 @@ def _caminhos_equivalentes(caminho_a: str | Path, caminho_b: str | Path) -> bool
         return os.path.samefile(a, b)
     except OSError:
         return False
+
+
+def _registro_corresponde_processo(
+    registro: RegistroInstalacao,
+    executavel: Path,
+) -> bool:
+    if _caminhos_equivalentes(registro.caminho_executavel, executavel):
+        return True
+    try:
+        raiz = Path(registro.raiz_instalacao).resolve(strict=False)
+        relativo = executavel.relative_to(raiz)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+    return (
+        len(relativo.parts) == 3
+        and relativo.parts[0].casefold() == "versions"
+        and relativo.parts[1] not in {"", ".", ".."}
+        and relativo.parts[2].casefold() == "sistema-pdv.exe"
+    )
 
 
 def _esta_sob_raiz(caminho: Path, raiz: Path) -> bool:

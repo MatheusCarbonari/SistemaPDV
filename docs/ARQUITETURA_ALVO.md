@@ -868,6 +868,39 @@ Binário Windows empacotado, arquivos de dados fora da instalação; instalador 
   diário e arquivos parciais. Não há repetição, restauração, rollback ou limpeza
   automática, substituição de executável, retenção nem retorno a `IDLE`.
 
+## Layout publicável versionado — T60-C.4A
+
+- O instalador mantém `%ProgramFiles%\Sistema-PDV\<ambiente>` separado de
+  `%ProgramData%`. A raiz contém `Sistema-PDV.exe` como launcher estável,
+  `active-version.json`, `versions/<version_id>` e `maintenance` com o
+  host administrativo independente e inventários imutáveis em
+  `maintenance/integrity/<identificador>.json`.
+- O T59 produz três artefatos: payload PyInstaller onedir, launcher onefile e
+  host administrativo onefile. Um inventário JSON canônico registra caminho,
+  tamanho e SHA-256 de cada arquivo do payload. O identificador instalado é
+  determinístico. Usa o prefixo `v1-` e a codificação Base32 minúscula, sem
+  preenchimento, do par ASCII `versão:build`. O seletor e o inventário
+  declaram `application_version` e `build_id`. A validação recalcula o
+  identificador e confere a correspondência entre os dois documentos.
+- O Inno copia cada artefato para sua área final, aplica ACL protegida com
+  leitura/execução para Operadores e controle total apenas para SYSTEM e
+  Administradores, valida novamente o inventário e somente então cria o
+  seletor. Registro, atalhos e descritor administrativo apontam para o launcher,
+  nunca para o payload mutável.
+- O launcher relê identidade e manutenção em ProgramData, valida seletor e
+  inventário sem reparar arquivos e inicia o executável por lista de argumentos,
+  com diretório de trabalho igual à raiz do payload. A aplicação versionada
+  valida novamente que é a versão ativa antes do mutex e também verifica o
+  estado de manutenção, impedindo o desvio pela execução direta.
+- O host instalado em `maintenance` não carrega módulos da árvore `versions` e,
+  no T60-C.4A, apenas exige elevação e recusa operações ainda não homologadas.
+  Atualização do host, troca atômica do seletor e publicação de uma nova versão
+  pertencem ao T60-C.4.
+- Layout plano anterior, reparo e reinstalação sobre árvores existentes são
+  recusados; não existe conversão silenciosa. Dados, configuração, backups,
+  logs e identidade em ProgramData não integram o inventário de programa nem a
+  remoção de arquivos de Program Files.
+
 ## Riscos e validações ainda necessários
 - Homologar em VM Windows limpa a instalação e desinstalação reais, ACLs entre
   contas, mutex entre sessões, encerramento abrupto e coexistência entre

@@ -2,13 +2,25 @@
   #define AmbienteCodigo "1"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\..\dist\windows\Sistema-PDV"
+  #define SourceDir "..\..\dist\windows"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\..\dist\installers"
 #endif
 #ifndef AppVersion
   #define AppVersion "0.1.0"
+#endif
+#ifndef VersionId
+  #define VersionId "v1-gaxdclrqhj3ws3rnorsxg5a"
+#endif
+#ifndef BuildId
+  #define BuildId "win-test"
+#endif
+#ifndef PackageId
+  #define PackageId "initial-win-test"
+#endif
+#ifndef IntegritySha256
+  #define IntegritySha256 "0000000000000000000000000000000000000000000000000000000000000000"
 #endif
 
 #define ProductId "62d747d5-49e6-47f8-9371-a8377c5857e2"
@@ -72,7 +84,17 @@ Name: "desktopicon"; Description: "Criar atalho na área de trabalho"; GroupDesc
 [Files]
 Source: "provision_installation.ps1"; Flags: dontcopy noencryption
 Source: "provision_installation.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\Sistema-PDV-Launcher.exe"; DestDir: "{app}"; DestName: "Sistema-PDV.exe"; Flags: ignoreversion
+Source: "{#SourceDir}\Sistema-PDV\*"; DestDir: "{app}\versions\{#VersionId}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\Sistema-PDV-Maintenance.exe"; DestDir: "{app}\maintenance"; Flags: ignoreversion
+Source: "{#SourceDir}\payload-integrity.json"; DestDir: "{app}\maintenance\integrity"; DestName: "{#VersionId}.json"; Flags: ignoreversion
+
+[UninstallDelete]
+Type: files; Name: "{app}\active-version.json"
+Type: dirifempty; Name: "{app}\versions\{#VersionId}"
+Type: dirifempty; Name: "{app}\versions"
+Type: dirifempty; Name: "{app}\maintenance\integrity"
+Type: dirifempty; Name: "{app}\maintenance"
 
 [Registry]
 Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "ProductId"; ValueData: "{#ProductId}"; Flags: uninsdeletekey
@@ -157,6 +179,12 @@ begin
     ' -ProgramDataRoot ' +
       QuoteArgument(ExpandConstant('{commonappdata}\Sistema-PDV\{#EnvironmentDir}')) +
     ' -AppId ' + QuoteArgument('{#StableAppId}');
+  Result := Result +
+    ' -VersionId ' + QuoteArgument('{#VersionId}') +
+    ' -ApplicationVersion ' + QuoteArgument('{#AppVersion}') +
+    ' -BuildId ' + QuoteArgument('{#BuildId}') +
+    ' -PackageId ' + QuoteArgument('{#PackageId}') +
+    ' -IntegritySha256 ' + QuoteArgument('{#IntegritySha256}');
 end;
 
 function RunHelper(

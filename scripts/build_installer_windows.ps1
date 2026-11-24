@@ -13,7 +13,7 @@ if (-not $PythonComando) {
     throw "Python não foi encontrado no PATH do ambiente de build."
 }
 $PythonExecutavel = $PythonComando.Source
-$Distribuicao = Join-Path $RaizProjeto "dist\windows\Sistema-PDV"
+$Distribuicao = Join-Path $RaizProjeto "dist\windows"
 $ScriptInno = Join-Path $RaizProjeto "installer\windows\Sistema-PDV.iss"
 $Helper = Join-Path $RaizProjeto "installer\windows\provision_installation.ps1"
 $DestinoPublicado = Join-Path $RaizProjeto "dist\installers"
@@ -68,6 +68,18 @@ try {
         "from services.version_service import VERSAO_APLICATIVO; " +
         "print(VERSAO_APLICATIVO)"
     )).Trim()
+    $CaminhoIntegridade = Join-Path $Distribuicao "payload-integrity.json"
+    $Integridade = Get-Content -LiteralPath $CaminhoIntegridade -Raw -Encoding UTF8 |
+        ConvertFrom-Json
+    if ($Integridade.application_version -cne $VersaoAplicativo) {
+        throw "A versão do payload T59 diverge da versão do instalador."
+    }
+    $VersionId = [string]$Integridade.version_id
+    $BuildId = [string]$Integridade.build_id
+    $PackageId = [string]$Integridade.package_id
+    $IntegritySha256 = (
+        Get-FileHash -LiteralPath $CaminhoIntegridade -Algorithm SHA256
+    ).Hash.ToLower()
     foreach ($AmbienteCodigo in @(1, 2)) {
         $Argumentos = @(
             "/Qp",
@@ -75,6 +87,10 @@ try {
             ("-DSourceDir=" + $Distribuicao),
             ("-DOutputDir=" + $Candidata),
             ("-DAppVersion=" + $VersaoAplicativo),
+            ("-DVersionId=" + $VersionId),
+            ("-DBuildId=" + $BuildId),
+            ("-DPackageId=" + $PackageId),
+            ("-DIntegritySha256=" + $IntegritySha256),
             $ScriptInno
         )
         & $ISCC @Argumentos

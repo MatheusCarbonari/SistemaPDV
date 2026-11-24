@@ -5,6 +5,14 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from services.contexto_instalacao_service import PRODUTO_ID
+from services.layout_publicavel_service import (
+    IntegridadePayloadError,
+    NOME_INTEGRIDADE_PAYLOAD,
+    criar_documento_integridade,
+    serializar_json_canonico,
+    validar_integridade_payload,
+)
 from tools.empacotamento_windows import (
     EmpacotamentoInvalidoError,
     validar_arvore_sem_dados,
@@ -21,11 +29,31 @@ def validar_fonte_instalador(
 ) -> None:
     distribuicao = distribuicao.resolve(strict=True)
     validar_arvore_sem_dados(distribuicao)
-    executavel = distribuicao / "Sistema-PDV.exe"
+    payload = distribuicao / "Sistema-PDV"
+    executavel = payload / "Sistema-PDV.exe"
     if not executavel.is_file():
         raise EmpacotamentoInvalidoError(
             "A distribuição T59 não contém Sistema-PDV.exe."
         )
+    exigidos_layout = (
+        distribuicao / "Sistema-PDV-Launcher.exe",
+        distribuicao / "Sistema-PDV-Maintenance.exe",
+        distribuicao / NOME_INTEGRIDADE_PAYLOAD,
+    )
+    if any(not item.is_file() for item in exigidos_layout):
+        raise EmpacotamentoInvalidoError(
+            "A distribuição não contém launcher, host e integridade do layout."
+        )
+    try:
+        validar_integridade_payload(
+            payload,
+            distribuicao / NOME_INTEGRIDADE_PAYLOAD,
+            produto_id=PRODUTO_ID,
+        )
+    except IntegridadePayloadError as erro:
+        raise EmpacotamentoInvalidoError(
+            "O inventário protegido não corresponde ao payload T59."
+        ) from erro
     if any(item.is_symlink() for item in distribuicao.rglob("*")):
         raise EmpacotamentoInvalidoError(
             "A distribuição T59 contém links não permitidos."
@@ -45,6 +73,10 @@ def validar_fonte_instalador(
         "D:P(A;;GA;;;SY)(A;;GA;;;BA)",
         "AcquireAdministrativeMutex",
         "ReleaseAdministrativeMutex",
+        "active-version.json",
+        "versions\\{#VersionId}",
+        "Sistema-PDV-Launcher.exe",
+        "Sistema-PDV-Maintenance.exe",
     )
     exigidos_helper = (
         '"preflight", "begin", "finalize", "check-running"',
@@ -56,6 +88,7 @@ def validar_fonte_instalador(
         '@{ Path = $manifests; Rights = "ReadAndExecute" }',
         "Uma identidade não autorizada recebeu escrita",
         "Operadores receberam controle administrativo",
+        "Assert-PayloadIntegrity",
     )
     ausentes = [item for item in exigidos_inno if item not in texto_inno]
     ausentes += [item for item in exigidos_helper if item not in texto_helper]
@@ -118,6 +151,29 @@ def validar_saida_instalador(
     return instaladores
 
 
+def gerar_integridade_payload(
+    distribuicao: Path,
+    *,
+    versao_aplicativo: str,
+    build_id: str,
+) -> Path:
+    raiz = distribuicao.resolve(strict=True)
+    documento = criar_documento_integridade(
+        raiz / "Sistema-PDV",
+        produto_id=PRODUTO_ID,
+        pacote_id=f"initial-{build_id}",
+        versao_aplicativo=versao_aplicativo,
+        build_id=build_id,
+    )
+    destino = raiz / NOME_INTEGRIDADE_PAYLOAD
+    if destino.exists():
+        raise EmpacotamentoInvalidoError(
+            "A integridade do payload não pode ser sobrescrita."
+        )
+    destino.write_bytes(serializar_json_canonico(documento) + b"\n")
+    return destino
+
+
 def _criar_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     comandos = parser.add_subparsers(dest="comando", required=True)
@@ -125,6 +181,10 @@ def _criar_parser() -> argparse.ArgumentParser:
     fonte.add_argument("--distribuicao", type=Path, required=True)
     fonte.add_argument("--script", type=Path, required=True)
     fonte.add_argument("--helper", type=Path, required=True)
+    integridade = comandos.add_parser("gerar-integridade")
+    integridade.add_argument("--distribuicao", type=Path, required=True)
+    integridade.add_argument("--versao", required=True)
+    integridade.add_argument("--build-id", required=True)
     saida = comandos.add_parser("validar-saida")
     saida.add_argument("--diretorio", type=Path, required=True)
     saida.add_argument("--versao", required=True)
@@ -138,6 +198,12 @@ def main() -> int:
             argumentos.distribuicao,
             argumentos.script,
             argumentos.helper,
+        )
+    elif argumentos.comando == "gerar-integridade":
+        gerar_integridade_payload(
+            argumentos.distribuicao,
+            versao_aplicativo=argumentos.versao,
+            build_id=argumentos.build_id,
         )
     else:
         validar_saida_instalador(argumentos.diretorio, argumentos.versao)

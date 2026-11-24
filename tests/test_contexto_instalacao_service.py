@@ -1,4 +1,5 @@
 import json
+import hashlib
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,6 +20,11 @@ from services.contexto_instalacao_service import (
     obter_contrato_acl,
     resolver_contexto_instalacao,
     verificar_estado_manutencao,
+)
+from services.layout_publicavel_service import (
+    criar_documento_integridade,
+    criar_identificador_versao,
+    serializar_json_canonico,
 )
 
 
@@ -241,3 +247,98 @@ def test_contrato_acl_separa_escrita_operacional_de_controle_administrativo(
     assert contexto.caminhos.manutencao in contrato.controle_administrativo
     assert contexto.caminhos.administrativo not in contrato.gravacao_operacional
     assert contexto.caminhos.manutencao not in contrato.gravacao_operacional
+
+
+def test_payload_versionado_exige_seletor_ativo_e_manutencao_livre(tmp_path) -> None:
+    ambiente = AmbienteInstalacao.HOMOLOGACAO
+    ambiente_id = AMBIENTE_HOMOLOGACAO_ID
+    instalacao_id = str(uuid4())
+    raiz = tmp_path / "Program Files" / "Sistema-PDV" / "Homologacao"
+    launcher = raiz / "Sistema-PDV.exe"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_bytes(b"launcher")
+    versao_id = criar_identificador_versao("0.1.0", "win-test")
+    payload = raiz / "versions" / versao_id
+    payload.mkdir(parents=True)
+    executavel = payload / "Sistema-PDV.exe"
+    executavel.write_bytes(b"payload")
+    integrity_app = raiz / "maintenance" / "integrity"
+    integrity_app.mkdir(parents=True)
+    integridade = integrity_app / f"{versao_id}.json"
+    documento_integridade = criar_documento_integridade(
+        payload,
+        produto_id=PRODUTO_ID,
+        pacote_id="initial-win-test",
+        versao_aplicativo="0.1.0",
+        build_id="win-test",
+    )
+    integridade.write_bytes(serializar_json_canonico(documento_integridade) + b"\n")
+    seletor = {
+        "application_version": "0.1.0",
+        "contract_version": 1,
+        "product_id": PRODUTO_ID,
+        "environment": ambiente.value,
+        "environment_id": ambiente_id,
+        "installation_id": instalacao_id,
+        "version_id": versao_id,
+        "package_id": "initial-win-test",
+        "build_id": "win-test",
+        "payload_path": f"versions/{versao_id}",
+        "executable_path": f"versions/{versao_id}/Sistema-PDV.exe",
+        "integrity_path": f"maintenance/integrity/{versao_id}.json",
+        "integrity_sha256": hashlib.sha256(integridade.read_bytes()).hexdigest(),
+    }
+    (raiz / "active-version.json").write_bytes(
+        serializar_json_canonico(seletor) + b"\n"
+    )
+    program_data = tmp_path / "ProgramData"
+    administrativo = (
+        program_data / "Sistema-PDV" / "Homologacao" / "administrative"
+    )
+    administrativo.mkdir(parents=True)
+    descritor = {
+        "contract_version": CONTRATO_IDENTIDADE_VERSAO,
+        "product_id": PRODUTO_ID,
+        "environment": ambiente.value,
+        "environment_id": ambiente_id,
+        "installation_id": instalacao_id,
+        "install_root": str(raiz.resolve()),
+        "executable_path": str(launcher.resolve()),
+    }
+    (administrativo / "installation.json").write_text(
+        json.dumps(descritor), encoding="utf-8"
+    )
+    registro = RegistroInstalacao(
+        PRODUTO_ID,
+        ambiente.value,
+        ambiente_id,
+        instalacao_id,
+        str(raiz.resolve()),
+        str(launcher.resolve()),
+    )
+
+    contexto = resolver_contexto_instalacao(
+        empacotado=True,
+        caminho_executavel=executavel,
+        provedor_registro=RegistroMemoria(registro),
+        program_data=program_data,
+        program_files=tmp_path / "Program Files",
+    )
+
+    assert contexto.caminho_executavel == executavel.resolve()
+    assert contexto.caminho_inicializacao == launcher.resolve()
+    with pytest.raises(EstadoManutencaoInvalidoError):
+        verificar_estado_manutencao(contexto)
+
+    seletor["version_id"] = criar_identificador_versao("0.2.0", "win-outro")
+    (raiz / "active-version.json").write_bytes(
+        serializar_json_canonico(seletor) + b"\n"
+    )
+    with pytest.raises(IdentidadeInstalacaoDivergenteError):
+        resolver_contexto_instalacao(
+            empacotado=True,
+            caminho_executavel=executavel,
+            provedor_registro=RegistroMemoria(registro),
+            program_data=program_data,
+            program_files=tmp_path / "Program Files",
+        )

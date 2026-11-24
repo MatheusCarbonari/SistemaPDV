@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import os
 import shutil
 import subprocess
@@ -11,8 +12,13 @@ from services.contexto_instalacao_service import (
     AMBIENTE_PRODUCAO_ID,
     PRODUTO_ID,
 )
+from services.layout_publicavel_service import (
+    criar_identificador_versao,
+    serializar_json_canonico,
+)
 from tools.empacotamento_windows import EmpacotamentoInvalidoError
 from tools.instalador_windows import (
+    gerar_integridade_payload,
     validar_fonte_instalador,
     validar_saida_instalador,
 )
@@ -30,13 +36,39 @@ def _criar_distribuicao_t59(raiz: Path) -> Path:
     (distribuicao / "_internal").mkdir(parents=True)
     (distribuicao / "Sistema-PDV.exe").write_bytes(b"executavel de teste")
     (distribuicao / "_internal" / "python314.dll").write_bytes(b"runtime")
-    return distribuicao
+    (raiz / "Sistema-PDV-Launcher.exe").write_bytes(b"launcher")
+    (raiz / "Sistema-PDV-Maintenance.exe").write_bytes(b"maintenance")
+    gerar_integridade_payload(
+        raiz,
+        versao_aplicativo="0.1.0",
+        build_id="win-test",
+    )
+    return raiz
 
 
 def test_fonte_do_instalador_aceita_distribuicao_t59_sem_dados(tmp_path) -> None:
     distribuicao = _criar_distribuicao_t59(tmp_path)
 
     validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER)
+
+
+def test_fonte_do_instalador_recusa_payload_alterado_apos_inventario(tmp_path) -> None:
+    distribuicao = _criar_distribuicao_t59(tmp_path)
+    (distribuicao / "Sistema-PDV" / "Sistema-PDV.exe").write_bytes(b"alterado")
+
+    with pytest.raises(EmpacotamentoInvalidoError, match="inventário protegido"):
+        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER)
+
+
+def test_fonte_do_instalador_recusa_identificador_divergente_do_inventario(tmp_path):
+    distribuicao = _criar_distribuicao_t59(tmp_path)
+    inventario = distribuicao / "payload-integrity.json"
+    documento = json.loads(inventario.read_bytes())
+    documento["version_id"] = criar_identificador_versao("0.1.0", "outro-build")
+    inventario.write_bytes(serializar_json_canonico(documento) + b"\n")
+
+    with pytest.raises(EmpacotamentoInvalidoError, match="inventário protegido"):
+        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER)
 
 
 @pytest.mark.parametrize(
@@ -84,7 +116,11 @@ def test_atalhos_e_desinstalacao_preservam_dados() -> None:
     assert "{commonprograms}\\{#AppDisplayName}" in texto
     assert "{commondesktop}\\{#AppDisplayName}" in texto
     assert "Flags: unchecked" in texto
-    assert "[UninstallDelete]" not in texto
+    assert 'Type: files; Name: "{app}\\active-version.json"' in texto
+    trecho_desinstalacao = texto.split("[UninstallDelete]", maxsplit=1)[1].split(
+        "[Registry]", maxsplit=1
+    )[0]
+    assert "{commonappdata}" not in trecho_desinstalacao
     assert "[Run]" not in texto
     assert "CloseApplications=no" in texto
     assert "RestartApplications=no" in texto
@@ -95,9 +131,10 @@ def test_provisionamento_publica_idle_somente_na_finalizacao() -> None:
     texto = HELPER.read_text(encoding="utf-8")
     inicio = texto.index('New-MaintenanceDocument $newId "INSTALLING"')
     descritor = texto.index("Write-NewUtf8Json $descriptorPath $descriptor")
+    integridade = texto.index("    Assert-PayloadIntegrity\n", inicio)
     idle = texto.index('New-MaintenanceDocument $InstallationId "IDLE"')
 
-    assert inicio < descritor < idle
+    assert inicio < integridade < descritor < idle
     assert "RegistryView]::Registry64" in texto
     assert "Assert-NoExistingRegistry" in texto
     assert "Assert-NewInstallation" in texto
@@ -226,6 +263,16 @@ def test_preflight_preserva_dados_existentes(tmp_path) -> None:
             str(dados),
             "-AppId",
             "Sistema-PDV-Producao",
+            "-VersionId",
+            criar_identificador_versao("0.1.0", "win-test"),
+            "-ApplicationVersion",
+            "0.1.0",
+            "-BuildId",
+            "win-test",
+            "-PackageId",
+            "initial-win-test",
+            "-IntegritySha256",
+            "0" * 64,
         ],
         check=False,
         capture_output=True,

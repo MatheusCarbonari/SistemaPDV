@@ -71,6 +71,9 @@ if (-not $CommitGit) {
 if (-not $BuildId -and $CommitGit) {
     $BuildId = "win-$($CommitGit.Substring(0, 12))"
 }
+if (-not $BuildId) {
+    throw "O layout versionado exige um identificador de build explícito."
+}
 
 $CaminhoExecucaoCompleto = [IO.Path]::GetFullPath($DiretorioExecucao)
 if (-not $CaminhoExecucaoCompleto.StartsWith(
@@ -177,6 +180,14 @@ $CaminhoRelatorio = Join-Path $DiretorioDistTemporario "build-report.json"
 $ConteudoRelatorio = ($Relatorio | ConvertTo-Json) + [Environment]::NewLine
 $Utf8SemBom = New-Object System.Text.UTF8Encoding($false)
 [IO.File]::WriteAllText($CaminhoRelatorio, $ConteudoRelatorio, $Utf8SemBom)
+
+& $PythonExecutavel -m tools.instalador_windows gerar-integridade `
+    --distribuicao $DiretorioDistTemporario `
+    --versao $VersaoAplicativo `
+    --build-id $BuildId
+if ($LASTEXITCODE -ne 0) {
+    throw "O inventário protegido do payload não pôde ser gerado."
+}
 
 if ($ConfiguracaoManifesto) {
     $ConfiguracaoManifesto = (Resolve-Path `
