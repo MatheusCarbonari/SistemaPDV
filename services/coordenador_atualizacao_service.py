@@ -52,6 +52,20 @@ from services.manifesto_pacote_service import (
     verificar_pacote_assinado,
 )
 from services.version_service import obter_identificacao_aplicativo
+from services.layout_publicavel_service import (
+    NOME_SELETOR_VERSAO,
+    SelecaoPayload,
+    validar_documento_seletor,
+)
+from services.publicacao_aplicacao_service import (
+    bytes_documento,
+    copiar_arquivo_assinado,
+    documentos_publicacao,
+    gravar_novo,
+    sha256_documento,
+    sincronizar_volume_windows,
+    substituir_seletor_windows,
+)
 
 
 CONTRATO_COORDENADOR_VERSAO = 1
@@ -74,6 +88,10 @@ NOME_DIRETORIO_MIGRACAO = "migration"
 NOME_TENTATIVA_MIGRACAO = "migration-attempt.json"
 NOME_EVIDENCIA_MIGRACAO = "migration-evidence.json"
 NOME_FALHA_MIGRACAO = "migration-failure.json"
+NOME_DIRETORIO_PUBLICACAO = "publication"
+NOME_TENTATIVA_PUBLICACAO = "publication-attempt.json"
+NOME_EVIDENCIA_PUBLICACAO = "publication-evidence.json"
+NOME_FALHA_PUBLICACAO = "publication-failure.json"
 POLITICAS_SEM_MIGRACAO_RECONHECIDAS = frozenset(
     {"T60-SEM-MIGRACAO-V1"}
 )
@@ -270,6 +288,35 @@ class BackupPreAtualizacaoError(CoordenadorAtualizacaoError):
 
 class MigracaoCoordenadaError(CoordenadorAtualizacaoError):
     pass
+
+
+class PublicacaoCoordenadaError(CoordenadorAtualizacaoError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class ResultadoPublicacaoAplicacao:
+    """Retrato da inspeção sob mutex.
+
+    `evidencia` identifica a prova física integralmente validada. Ela pode
+    existir em manutenção restrita. Decisões de continuidade devem usar
+    `continuidade_autorizada` de uma inspeção atual, sob exclusividade.
+    """
+
+    operacao_id: str
+    estado: EstadoAtualizacao
+    seletor_observado: str
+    evidencia: Path | None
+    _diario_e_manutencao_confirmados: bool = False
+
+    @property
+    def continuidade_autorizada(self) -> bool:
+        return (
+            self.estado is EstadoAtualizacao.APPLICATION_PUBLISHED
+            and self.seletor_observado == "NEW"
+            and self.evidencia is not None
+            and self._diario_e_manutencao_confirmados
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,7 +535,7 @@ def preparar_atualizacao_comercial(
             _transicionar(
                 diario,
                 EstadoAtualizacao.PACKAGE_VALIDATED,
-                "SIGNED_PACKAGE_FULLY_VERIFIED",
+                _vinculo_pacote(pacote),
                 pacote=pacote,
             )
             _publicar_estado_manutencao(
@@ -885,6 +932,7 @@ def avancar_migracao_coordenada(
                 raise MigracaoCoordenadaError(
                     "O schema de destino não corresponde ao mecanismo T58 instalado."
                 )
+            _exigir_pacote_original(diretorio_operacao, pacote)
 
             evidencia_backup = inspecionar_evidencia_backup_pre_atualizacao(
                 contexto,
@@ -1002,7 +1050,7 @@ def avancar_migracao_coordenada(
             _transicionar(
                 diario,
                 EstadoAtualizacao.MIGRATION_COMPLETED,
-                "SQLITE_MIGRATION_AND_POST_VALIDATION_COMPLETED",
+                _vinculo_migracao(diretorio_operacao),
             )
             _publicar_estado_manutencao(
                 contexto,
@@ -1078,6 +1126,519 @@ def avancar_migracao_coordenada(
                 "A migração falhou e a instalação permanece restrita."
             ) from erro
         raise
+
+
+def avancar_publicacao_aplicacao(
+    operacao_id: str,
+    contexto: ContextoInstalacao,
+    *,
+    verificar_administrador: Callable[[], bool] | None = None,
+    verificar_aplicativo_encerrado: Callable[[], bool] | None = None,
+    backend_mutex: BackendMutex | None = None,
+    agora: Callable[[], datetime] | None = None,
+    verificar_acl_administrativa: Callable[[Path, str], dict] | None = None,
+    ao_avancar: Callable[[str], None] | None = None,
+) -> ResultadoPublicacaoAplicacao:
+    """Continua uma única operação com migração comprovada, sob manutenção."""
+    _exigir_administrador(verificar_administrador or _processo_windows_elevado)
+    _validar_uuid(operacao_id)
+    relogio = agora or (lambda: datetime.now(UTC))
+    verificar_acl = verificar_acl_administrativa or _verificar_acl_administrativa_windows
+    try:
+        with adquirir_manutencao_exclusiva(contexto, backend=backend_mutex) as exclusivo:
+            if exclusivo.mutex_abandonado:
+                raise ExclusividadeAtualizacaoError("O mutex administrativo foi abandonado.")
+            _exigir_aplicativo_encerrado(
+                verificar_aplicativo_encerrado or _nenhum_sistema_pdv_em_execucao
+            )
+            diretorio, estado = _contexto_publicacao(contexto, operacao_id, verificar_acl)
+            if (
+                estado["state"] != EstadoAtualizacao.MIGRATION_COMPLETED.value
+                or _ler_json_canonico_protegido(contexto.caminhos.estado_manutencao)["status"]
+                != EstadoAtualizacao.MIGRATION_COMPLETED.value
+            ):
+                raise PublicacaoCoordenadaError("A publicação exige MIGRATION_COMPLETED.")
+            diario = _carregar_diario_existente(contexto, diretorio, estado, relogio)
+            publicacao = diretorio / NOME_DIRETORIO_PUBLICACAO
+            etapa = "PREPARATION"
+            pode_ter_trocado = False
+            area_criada = False
+            try:
+                # A presença deste diretório é um bloqueio durável de repetição,
+                # inclusive se a primeira evidência ainda não tiver sido publicada.
+                publicacao.mkdir(exist_ok=False)
+                _acls_publicacao(contexto, verificar_acl, diretorio, (publicacao,))
+                area_criada = True
+                sincronizar_volume_windows(publicacao)
+                if ao_avancar:
+                    ao_avancar("BEFORE_PREPARATION")
+                pacote = _revalidar_cadeia_publicacao(
+                    contexto, diretorio, estado, verificar_acl
+                )
+                raiz = contexto.raiz_instalacao
+                seletor = raiz / NOME_SELETOR_VERSAO
+                _validar_raiz_publicacao(contexto, verificar_acl)
+                anterior = _ler_json_canonico_protegido(seletor)
+                instalado = _validar_selecao_publicacao(contexto, anterior, verificar_acl)
+                novo, inventario = documentos_publicacao(contexto, pacote)
+                _validar_versoes_publicacao(anterior, novo, estado)
+                destino = raiz / novo["payload_path"]
+                caminho_inventario = raiz / novo["integrity_path"]
+                temporario = raiz / f".{NOME_SELETOR_VERSAO}.{operacao_id}.tmp"
+                if any(os.path.lexists(caminho) for caminho in (
+                    destino, caminho_inventario, temporario,
+                )):
+                    raise PublicacaoCoordenadaError("O destino versionado já está ocupado.")
+                tentativa = _documento_tentativa_publicacao(
+                    estado, diretorio, pacote, anterior, novo, relogio(),
+                )
+                _gravar_documento_publicacao(publicacao / NOME_TENTATIVA_PUBLICACAO, tentativa)
+                sincronizar_volume_windows(publicacao)
+                etapa = "ATTEMPT_RECORDED"
+                if ao_avancar:
+                    ao_avancar(etapa)
+
+                etapa = "DURING_COPY"
+                destino.mkdir(exist_ok=False)
+                _acls_publicacao(contexto, verificar_acl, raiz, (destino,))
+                staging = diretorio / "staging"
+                for item in inventario["files"]:
+                    origem = staging / "Sistema-PDV" / item["path"]
+                    _validar_area_sob_raiz(staging, origem)
+                    arquivo = destino / item["path"]
+                    _preparar_subdiretorios_publicacao(destino, arquivo.parent)
+                    copiar_arquivo_assinado(origem, arquivo, item["size"], item["sha256"])
+                    if ao_avancar:
+                        ao_avancar(etapa)
+                gravar_novo(caminho_inventario, bytes_documento(inventario))
+                _validar_selecao_publicacao(contexto, novo, verificar_acl)
+                etapa = "PAYLOAD_VALIDATED"
+                if ao_avancar:
+                    ao_avancar(etapa)
+
+                gravar_novo(temporario, bytes_documento(novo))
+                _acls_publicacao(contexto, verificar_acl, raiz, (temporario,))
+                if _ler_json_canonico_protegido(temporario) != novo:
+                    raise PublicacaoCoordenadaError("O seletor temporário diverge do plano.")
+                sincronizar_volume_windows(raiz)
+                etapa = "BEFORE_SWITCH"
+                if ao_avancar:
+                    ao_avancar(etapa)
+                if _ler_json_canonico_protegido(seletor) != anterior:
+                    raise PublicacaoCoordenadaError("O seletor existente mudou durante a preparação.")
+                if instalado.raiz_payload == destino:
+                    raise PublicacaoCoordenadaError("O destino coincide com a versão preservada.")
+                etapa = "SWITCH_STARTED"
+                pode_ter_trocado = True
+                if ao_avancar:
+                    ao_avancar(etapa)
+                substituir_seletor_windows(temporario, seletor)
+                etapa = "SELECTOR_SWITCHED"
+                if ao_avancar:
+                    ao_avancar(etapa)
+                sincronizar_volume_windows(raiz)
+
+                evidencia = publicacao / NOME_EVIDENCIA_PUBLICACAO
+                documento = _documento_evidencia_publicacao(tentativa, relogio())
+                _gravar_documento_publicacao(evidencia, documento)
+                sincronizar_volume_windows(publicacao)
+                etapa = "EVIDENCE_PUBLISHED"
+                if ao_avancar:
+                    ao_avancar(etapa)
+                inspecao = _inspecionar_publicacao(contexto, diretorio, estado, verificar_acl)
+                if inspecao.evidencia != evidencia or inspecao.seletor_observado != "NEW":
+                    raise PublicacaoCoordenadaError("A inspeção não confirmou a publicação.")
+                etapa = "JOURNAL_TRANSITION"
+                _transicionar(
+                    diario, EstadoAtualizacao.APPLICATION_PUBLISHED,
+                    _vinculo_publicacao(documento),
+                )
+                _publicar_estado_manutencao(
+                    contexto, EstadoAtualizacao.APPLICATION_PUBLISHED.value, operacao_id,
+                    EstadoAtualizacao.APPLICATION_PUBLISHED,
+                )
+                sincronizar_volume_windows(publicacao)
+                estado_publicado = inspecionar_diario_atualizacao(contexto, operacao_id)
+                resultado = _inspecionar_publicacao(
+                    contexto, diretorio, estado_publicado, verificar_acl,
+                )
+                if not resultado.continuidade_autorizada:
+                    raise PublicacaoCoordenadaError(
+                        "O diário e a manutenção não confirmaram a conclusão administrativa."
+                    )
+                return resultado
+            except BaseException as erro:
+                _restringir_publicacao(
+                    diario, publicacao if area_criada else None, etapa, erro,
+                    pode_ter_trocado,
+                )
+                raise
+    except CoordenadorAtualizacaoError:
+        raise
+    except (InstanciaUnicaError, ContextoInstalacaoError) as erro:
+        raise ExclusividadeAtualizacaoError(
+            "A instalação não está disponível para publicação administrativa."
+        ) from erro
+    except Exception as erro:
+        raise PublicacaoCoordenadaError(
+            "A publicação não pôde ser comprovada. A operação exige revisão administrativa."
+        ) from erro
+
+
+def inspecionar_publicacao_aplicacao(
+    contexto: ContextoInstalacao,
+    operacao_id: str,
+    *,
+    verificar_administrador: Callable[[], bool] | None = None,
+    verificar_aplicativo_encerrado: Callable[[], bool] | None = None,
+    backend_mutex: BackendMutex | None = None,
+    verificar_acl_administrativa: Callable[[Path, str], dict] | None = None,
+) -> ResultadoPublicacaoAplicacao:
+    """Lê a cadeia e a seleção observada sem concluir nem repetir a operação."""
+    _exigir_administrador(verificar_administrador or _processo_windows_elevado)
+    _validar_uuid(operacao_id)
+    verificar_acl = verificar_acl_administrativa or _verificar_acl_administrativa_windows
+    with adquirir_manutencao_exclusiva(contexto, backend=backend_mutex) as exclusivo:
+        if exclusivo.mutex_abandonado:
+            raise ExclusividadeAtualizacaoError("O mutex administrativo foi abandonado.")
+        _exigir_aplicativo_encerrado(
+            verificar_aplicativo_encerrado or _nenhum_sistema_pdv_em_execucao
+        )
+        diretorio, estado = _contexto_publicacao(contexto, operacao_id, verificar_acl)
+        return _inspecionar_publicacao(contexto, diretorio, estado, verificar_acl)
+
+
+def _contexto_publicacao(contexto, operacao_id, verificar_acl) -> tuple[Path, dict]:
+    validar_identidade_comercial_para_manutencao(contexto)
+    if not manifesto_service.CHAVES_PUBLICAS_COMERCIAIS:
+        raise AncoraConfiancaAusenteError("Nenhuma âncora comercial foi autorizada.")
+    raiz = contexto.caminhos.raiz_ambiente
+    administrativo = contexto.caminhos.administrativo
+    coordenador = _raiz_coordenador(contexto)
+    operacoes = coordenador / "operations"
+    diretorio = operacoes / operacao_id
+    manutencao = contexto.caminhos.manutencao
+    for caminho in (administrativo, manutencao):
+        _acls_publicacao(contexto, verificar_acl, raiz, (caminho,), protegida=True)
+    _acls_publicacao(contexto, verificar_acl, raiz, (
+        coordenador, operacoes, diretorio, diretorio / "state.json",
+        diretorio / "events", contexto.caminhos.estado_manutencao,
+        contexto.caminhos.descritor_identidade,
+    ))
+    if tuple(operacoes.iterdir()) != (diretorio,):
+        raise DiarioAtualizacaoError("O histórico da instalação é ambíguo.")
+    _acls_publicacao(contexto, verificar_acl, diretorio, tuple((diretorio / "events").iterdir()))
+    return diretorio, inspecionar_diario_atualizacao(contexto, operacao_id)
+
+
+def _acls_publicacao(contexto, verificar_acl, raiz, caminhos, *, protegida=False) -> None:
+    grupo = obter_contrato_acl(contexto).grupo_operadores
+    caminhos = tuple(caminhos)
+    for caminho in caminhos:
+        _validar_area_sob_raiz(raiz, caminho)
+    if verificar_acl is _verificar_acl_administrativa_windows and caminhos:
+        try:
+            resultados = _ler_acls_windows(caminhos, grupo)
+        except Exception as erro:
+            raise StagingAtualizacaoError("As DACLs da publicação não foram comprovadas.") from erro
+        for resultado in resultados:
+            _validar_resultado_acl(resultado, protegida)
+        return
+    for caminho in caminhos:
+        _comprovar_acl_administrativa(caminho, grupo, protegida, verificar_acl)
+
+
+def _validar_raiz_publicacao(contexto, verificar_acl) -> None:
+    raiz = contexto.raiz_instalacao
+    entrada = contexto.caminho_inicializacao or contexto.caminho_executavel
+    if entrada != raiz / "Sistema-PDV.exe":
+        raise PublicacaoCoordenadaError("A instalação não aponta para o launcher estável.")
+    _acls_publicacao(contexto, verificar_acl, raiz, (
+        raiz, raiz / "versions", raiz / "maintenance", raiz / "maintenance" / "integrity",
+    ), protegida=True)
+    arquivos = (
+        entrada, raiz / NOME_SELETOR_VERSAO,
+        raiz / "maintenance" / "Sistema-PDV-Maintenance.exe",
+    )
+    _acls_publicacao(contexto, verificar_acl, raiz, arquivos)
+    for arquivo in arquivos:
+        fisico = arquivo.lstat()
+        if not stat.S_ISREG(fisico.st_mode) or fisico.st_nlink != 1:
+            raise PublicacaoCoordenadaError("O layout estável contém um arquivo incompatível.")
+
+
+def _validar_selecao_publicacao(contexto, seletor, verificar_acl) -> SelecaoPayload:
+    selecao = validar_documento_seletor(
+        contexto.raiz_instalacao, seletor, produto_id=contexto.produto_id,
+        ambiente=contexto.ambiente.value, ambiente_id=contexto.ambiente_id,
+        instalacao_id=contexto.instalacao_id,
+    )
+    _acls_publicacao(contexto, verificar_acl, contexto.raiz_instalacao, (
+        selecao.caminho_integridade, *_arvore_publicacao(selecao.raiz_payload),
+    ))
+    return selecao
+
+
+def _arvore_publicacao(raiz: Path):
+    pendentes = [raiz]
+    while pendentes:
+        caminho = pendentes.pop()
+        _validar_area_sob_raiz(raiz, caminho)
+        estado = caminho.lstat()
+        if stat.S_ISDIR(estado.st_mode):
+            pendentes.extend(caminho.iterdir())
+        elif not stat.S_ISREG(estado.st_mode) or estado.st_nlink != 1:
+            raise PublicacaoCoordenadaError("O payload contém entrada física incompatível.")
+        yield caminho
+
+
+def _preparar_subdiretorios_publicacao(raiz: Path, destino: Path) -> None:
+    """Confere cada antecessor antes de criar ou atravessar um filho."""
+    _validar_area_sob_raiz(raiz, raiz)
+    atual = raiz
+    for parte in destino.relative_to(raiz).parts:
+        atual /= parte
+        atual.mkdir(exist_ok=True)
+        _validar_area_sob_raiz(raiz, atual)
+        if not stat.S_ISDIR(atual.lstat().st_mode):
+            raise PublicacaoCoordenadaError("O destino da cópia contém entrada incompatível.")
+
+
+def _evento_publicacao(diretorio: Path, estado: EstadoAtualizacao) -> dict | None:
+    for caminho in sorted((diretorio / "events").iterdir()):
+        evento = _ler_json_canonico_protegido(caminho)
+        if evento["state"] == estado.value:
+            return evento
+    return None
+
+
+def _vinculo_pacote(pacote: ResultadoVerificacaoPacote) -> str:
+    return f"SIGNED_PACKAGE_FULLY_VERIFIED:{pacote.manifesto_sha256}:{pacote.assinatura_sha256}"
+
+
+def _exigir_pacote_original(diretorio: Path, pacote: ResultadoVerificacaoPacote) -> None:
+    evento = _evento_publicacao(diretorio, EstadoAtualizacao.PACKAGE_VALIDATED)
+    if evento is None or evento["validation"] != _vinculo_pacote(pacote):
+        raise PacoteAtualizacaoRecusadoError(
+            "O pacote em staging não possui o vínculo autenticado da validação original."
+        )
+
+
+def _vinculo_migracao(diretorio: Path) -> str:
+    migracao = diretorio / NOME_DIRETORIO_MIGRACAO
+    tentativa = _ler_json_canonico_protegido(migracao / NOME_TENTATIVA_MIGRACAO)
+    evidencia = _ler_json_canonico_protegido(migracao / NOME_EVIDENCIA_MIGRACAO)
+    return (
+        f"SQLITE_MIGRATION_AND_POST_VALIDATION_COMPLETED:"
+        f"{sha256_documento(tentativa)}:{sha256_documento(evidencia)}"
+    )
+
+
+def _revalidar_cadeia_publicacao(
+    contexto, diretorio, estado, verificar_acl
+) -> ResultadoVerificacaoPacote:
+    staging = diretorio / "staging"
+    migracao = diretorio / NOME_DIRETORIO_MIGRACAO
+    backup = diretorio / NOME_DIRETORIO_BACKUP_ATUALIZACAO
+    _acls_publicacao(contexto, verificar_acl, diretorio, (
+        *_arvore_publicacao(staging),
+        migracao, migracao / NOME_EVIDENCIA_MIGRACAO, migracao / NOME_TENTATIVA_MIGRACAO,
+        backup, backup / NOME_BACKUP_ATUALIZACAO, backup / NOME_EVIDENCIA_BACKUP,
+    ))
+    pacote = verificar_pacote_assinado(
+        staging, contexto=contexto,
+        versao_aplicativo_origem=estado["application_version_source"],
+        versao_schema_origem=estado["schema_version_source"],
+    )
+    _exigir_pacote_original(diretorio, pacote)
+    evento = _evento_publicacao(diretorio, EstadoAtualizacao.MIGRATION_COMPLETED)
+    if evento is None or evento["validation"] != _vinculo_migracao(diretorio):
+        raise PublicacaoCoordenadaError("O diário não comprova a evidência original da migração.")
+    _validar_origem_sqlite_administrativa(contexto)
+    inspecionar_evidencia_migracao_coordenada(
+        contexto, estado["operation_id"], sem_efeitos_sqlite=True,
+    )
+    return pacote
+
+
+def _validar_versoes_publicacao(anterior: dict, novo: dict, estado: dict) -> None:
+    if anterior["application_version"] != estado["application_version_source"]:
+        raise PublicacaoCoordenadaError("A versão instalada diverge da origem autenticada.")
+    if anterior["version_id"] == novo["version_id"]:
+        raise PublicacaoCoordenadaError("O identificador novo coincide com a versão instalada.")
+
+
+def _documento_tentativa_publicacao(estado, diretorio, pacote, anterior, novo, instante):
+    migracao = _evento_publicacao(diretorio, EstadoAtualizacao.MIGRATION_COMPLETED)
+    return {
+        "contract_version": 1,
+        **{campo: estado[campo] for campo in (
+            "operation_id", "product_id", "environment", "environment_id",
+            "installation_id", "package_id", "build_id",
+        )},
+        "recorded_at_utc": _instante_utc(instante, PublicacaoCoordenadaError),
+        "migration_event_sha256": sha256_documento(migracao),
+        "migration_validation": migracao["validation"],
+        "package_manifest_sha256": pacote.manifesto_sha256,
+        "package_signature_sha256": pacote.assinatura_sha256,
+        "previous_selector": anterior,
+        "previous_selector_sha256": sha256_documento(anterior),
+        "new_selector": novo,
+        "new_selector_sha256": sha256_documento(novo),
+    }
+
+
+def _documento_evidencia_publicacao(tentativa: dict, instante: datetime) -> dict:
+    return {
+        "contract_version": 1,
+        "operation_id": tentativa["operation_id"],
+        "attempt_sha256": sha256_documento(tentativa),
+        "published_selector_sha256": tentativa["new_selector_sha256"],
+        "durability": "WINDOWS_NTFS_VOLUME_FLUSH",
+        "validated_at_utc": _instante_utc(instante, PublicacaoCoordenadaError),
+    }
+
+
+def _vinculo_publicacao(documento: dict) -> str:
+    return f"APPLICATION_SELECTOR_PUBLISHED:{sha256_documento(documento)}"
+
+
+def _gravar_documento_publicacao(caminho: Path, documento: dict) -> None:
+    gravar_novo(caminho, bytes_documento(documento))
+
+
+def _inspecionar_publicacao(contexto, diretorio, estado, verificar_acl):
+    operacao_id = estado["operation_id"]
+    estado_atual = EstadoAtualizacao(estado["state"])
+    evento = _evento_publicacao(diretorio, EstadoAtualizacao.APPLICATION_PUBLISHED)
+    _validar_evento_publicacao_corrente(estado, estado_atual, evento)
+    publicacao = diretorio / NOME_DIRETORIO_PUBLICACAO
+    _acls_publicacao(contexto, verificar_acl, diretorio, (publicacao,))
+    tentativa_path = publicacao / NOME_TENTATIVA_PUBLICACAO
+    evidencia_path = publicacao / NOME_EVIDENCIA_PUBLICACAO
+    if not os.path.lexists(tentativa_path):
+        if os.path.lexists(evidencia_path) or evento is not None:
+            raise PublicacaoCoordenadaError("A evidência de publicação não possui tentativa.")
+        return ResultadoPublicacaoAplicacao(operacao_id, estado_atual, "UNKNOWN", None)
+    _acls_publicacao(contexto, verificar_acl, diretorio, (tentativa_path,))
+    tentativa = _ler_json_canonico_protegido(tentativa_path)
+    instante = _validar_instante_publicacao(tentativa.get("recorded_at_utc"))
+    pacote = _revalidar_cadeia_publicacao(contexto, diretorio, estado, verificar_acl)
+    novo, inventario = documentos_publicacao(contexto, pacote)
+    anterior = tentativa.get("previous_selector")
+    _validar_raiz_publicacao(contexto, verificar_acl)
+    _validar_selecao_publicacao(contexto, anterior, verificar_acl)
+    _validar_versoes_publicacao(anterior, novo, estado)
+    esperada = _documento_tentativa_publicacao(
+        estado, diretorio, pacote, anterior, novo, instante,
+    )
+    if bytes_documento(tentativa) != bytes_documento(esperada):
+        raise PublicacaoCoordenadaError("A tentativa diverge da cadeia administrativa.")
+
+    seletor = _ler_json_canonico_protegido(contexto.raiz_instalacao / NOME_SELETOR_VERSAO)
+    hash_seletor = sha256_documento(seletor)
+    candidato_validado = os.path.lexists(contexto.raiz_instalacao / novo["integrity_path"])
+    if candidato_validado:
+        candidato = _validar_selecao_publicacao(contexto, novo, verificar_acl)
+        if candidato.sha256_integridade != sha256_documento(inventario):
+            raise PublicacaoCoordenadaError("O inventário novo diverge do pacote assinado.")
+    observado = "DIVERGENT"
+    if hash_seletor == tentativa["previous_selector_sha256"]:
+        observado = "PREVIOUS"
+    elif hash_seletor == tentativa["new_selector_sha256"]:
+        if not candidato_validado:
+            raise PublicacaoCoordenadaError("O seletor novo não possui inventário verificável.")
+        observado = "NEW"
+    if not os.path.lexists(evidencia_path):
+        if evento is not None:
+            raise PublicacaoCoordenadaError("O diário publicado não possui evidência final.")
+        return ResultadoPublicacaoAplicacao(operacao_id, estado_atual, observado, None)
+
+    _acls_publicacao(contexto, verificar_acl, diretorio, (evidencia_path,))
+    evidencia = _ler_json_canonico_protegido(evidencia_path)
+    instante_final = _validar_instante_publicacao(evidencia.get("validated_at_utc"))
+    if (
+        observado != "NEW" or instante_final < instante
+        or bytes_documento(evidencia) != bytes_documento(
+            _documento_evidencia_publicacao(tentativa, instante_final)
+        )
+    ):
+        raise PublicacaoCoordenadaError("A evidência final diverge do seletor ou da tentativa.")
+    if evento is not None and evento["validation"] != _vinculo_publicacao(evidencia):
+        raise PublicacaoCoordenadaError("O diário diverge da evidência final da publicação.")
+    if inspecionar_diario_atualizacao(contexto, operacao_id) != estado:
+        raise DiarioAtualizacaoError("O diário mudou durante a inspeção da publicação.")
+    conclusao_confirmada = (
+        estado_atual is EstadoAtualizacao.APPLICATION_PUBLISHED
+        and bytes_documento(_ler_json_canonico_protegido(contexto.caminhos.estado_manutencao))
+        == bytes_documento(_documento_estado_manutencao(
+            contexto, estado_atual.value, operacao_id, estado_atual,
+        ))
+    )
+    return ResultadoPublicacaoAplicacao(
+        operacao_id, estado_atual, observado, evidencia_path, conclusao_confirmada,
+    )
+
+
+def _validar_evento_publicacao_corrente(
+    estado: dict, estado_atual: EstadoAtualizacao, evento: dict | None
+) -> None:
+    if estado_atual is EstadoAtualizacao.APPLICATION_PUBLISHED:
+        if (
+            evento is None
+            or evento["sequence"] != estado["sequence"]
+            or sha256_documento(evento) != estado["last_event_sha256"]
+        ):
+            raise DiarioAtualizacaoError("O estado publicado diverge do seu evento no diário.")
+        return
+    estados_posteriores = {EstadoAtualizacao.HEALTH_VALIDATED, EstadoAtualizacao.COMPLETED}
+    if evento is None:
+        if estado_atual in estados_posteriores:
+            raise DiarioAtualizacaoError("O estado corrente não possui evento de publicação.")
+        return
+    if (
+        evento["sequence"] >= estado["sequence"]
+        or estado_atual not in estados_posteriores | {EstadoAtualizacao.RESTRICTED_MAINTENANCE}
+    ):
+        raise DiarioAtualizacaoError("O evento de publicação é incompatível com o estado corrente.")
+
+
+def _validar_instante_publicacao(valor: object) -> datetime:
+    _validar_instante_utc(valor, PublicacaoCoordenadaError, "Instante UTC de publicação inválido.")
+    return datetime.fromisoformat(valor)
+
+
+def _restringir_publicacao(diario, publicacao, etapa, erro, pode_ter_trocado) -> None:
+    if publicacao is not None:
+        try:
+            _gravar_documento_publicacao(publicacao / NOME_FALHA_PUBLICACAO, {
+                "contract_version": 1,
+                "operation_id": diario.operacao_id,
+                "installation_id": diario.contexto.instalacao_id,
+                "package_id": diario.pacote_id,
+                "build_id": diario.build_id,
+                "stage": etapa,
+                "error_type": type(erro).__name__,
+                "selector_may_have_changed": pode_ter_trocado,
+                "recorded_at_utc": _instante_utc(diario.agora(), PublicacaoCoordenadaError),
+            })
+        except Exception:
+            pass
+    try:
+        _transicionar(
+            diario, EstadoAtualizacao.RESTRICTED_MAINTENANCE,
+            "APPLICATION_PUBLICATION_FAILED", codigo_erro=type(erro).__name__,
+        )
+    except Exception:
+        pass
+    try:
+        _publicar_estado_manutencao(
+            diario.contexto, STATUS_MANUTENCAO_RESTRITA,
+            diario.operacao_id, EstadoAtualizacao.RESTRICTED_MAINTENANCE,
+        )
+        sincronizar_volume_windows(diario.diretorio)
+    except Exception:
+        pass
 
 
 def inspecionar_diario_atualizacao(
@@ -1226,6 +1787,8 @@ def inspecionar_diario_atualizacao(
 def inspecionar_evidencia_backup_pre_atualizacao(
     contexto: ContextoInstalacao,
     operacao_id: str,
+    *,
+    sem_efeitos_sqlite: bool = False,
 ) -> EvidenciaBackupPreAtualizacao:
     """Revalida arquivo, hash e metadados sem restaurar a cópia."""
     _validar_uuid(operacao_id)
@@ -1305,10 +1868,14 @@ def inspecionar_evidencia_backup_pre_atualizacao(
         raise BackupPreAtualizacaoError(
             "O arquivo de backup diverge da evidência administrativa."
         )
-    _validar_backup_sqlite_atualizacao(
-        caminho_backup,
-        documento["schema_version_source"],
-    )
+    if sem_efeitos_sqlite:
+        _validar_banco_pos_migracao(
+            caminho_backup, documento["schema_version_source"], imutavel=True
+        )
+    else:
+        _validar_backup_sqlite_atualizacao(
+            caminho_backup, documento["schema_version_source"],
+        )
     return EvidenciaBackupPreAtualizacao(
         operacao_id=operacao_id,
         instalacao_id=contexto.instalacao_id,
@@ -1322,6 +1889,8 @@ def inspecionar_evidencia_backup_pre_atualizacao(
 def inspecionar_evidencia_migracao_coordenada(
     contexto: ContextoInstalacao,
     operacao_id: str,
+    *,
+    sem_efeitos_sqlite: bool = False,
 ) -> EvidenciaMigracaoCoordenada:
     """Revalida a evidência e o banco final sem confiar na execução anterior."""
     _validar_uuid(operacao_id)
@@ -1500,7 +2069,9 @@ def inspecionar_evidencia_migracao_coordenada(
         raise MigracaoCoordenadaError(
             "A tentativa documentada diverge do pacote assinado."
         )
-    backup = inspecionar_evidencia_backup_pre_atualizacao(contexto, operacao_id)
+    backup = inspecionar_evidencia_backup_pre_atualizacao(
+        contexto, operacao_id, sem_efeitos_sqlite=sem_efeitos_sqlite
+    )
     if (
         documento["backup_sha256"] != backup.sha256
         or documento["backup_size_bytes"] != backup.tamanho_bytes
@@ -1513,6 +2084,7 @@ def inspecionar_evidencia_migracao_coordenada(
     _validar_banco_pos_migracao(
         contexto.caminhos.banco,
         documento["schema_version_target"],
+        imutavel=sem_efeitos_sqlite,
     )
     validar_identidade_comercial_para_manutencao(contexto)
     return EvidenciaMigracaoCoordenada(
@@ -1566,7 +2138,9 @@ def _validar_plano_migracao_assinado(
         )
 
 
-def _validar_banco_pos_migracao(caminho: Path, versao_destino: int) -> dict:
+def _validar_banco_pos_migracao(
+    caminho: Path, versao_destino: int, *, imutavel: bool = False
+) -> dict:
     conexao = None
     try:
         estado = os.lstat(caminho)
@@ -1579,8 +2153,15 @@ def _validar_banco_pos_migracao(caminho: Path, versao_destino: int) -> dict:
             )
         ):
             raise OSError
-        uri = caminho.resolve(strict=True).as_posix()
-        conexao = sqlite3.connect(f"file:{uri}?mode=ro", uri=True)
+        if imutavel:
+            for sufixo in ("-wal", "-shm", "-journal"):
+                if os.path.lexists(caminho.with_name(caminho.name + sufixo)):
+                    raise MigracaoCoordenadaError(
+                        "A publicação não pode inspecionar um SQLite com auxiliares presentes."
+                    )
+        uri = caminho.resolve(strict=True).as_uri()
+        parametros = "?mode=ro&immutable=1" if imutavel else "?mode=ro"
+        conexao = sqlite3.connect(uri + parametros, uri=True)
         conexao.execute("PRAGMA query_only = ON")
         integridade = tuple(
             linha[0]
@@ -2397,36 +2978,44 @@ def _verificar_acl_administrativa_windows(
     grupo_operadores: str,
 ) -> dict:
     """Lê a DACL efetiva sem alterar permissões do sistema."""
+    return _ler_acls_windows((caminho,), grupo_operadores)[0]
+
+
+def _ler_acls_windows(caminhos: tuple[Path, ...], grupo_operadores: str) -> list[dict]:
     if sys.platform != "win32":
         raise OSError("A inspeção NTFS só está disponível no Windows.")
     powershell = _powershell_windows_sistema()
     script = r"""
 $ErrorActionPreference = 'Stop'
-$Path = [Environment]::GetEnvironmentVariable('SISTEMA_PDV_ACL_PATH', 'Process')
 $Operators = [Environment]::GetEnvironmentVariable('SISTEMA_PDV_ACL_OPERATORS', 'Process')
-$acl = Get-Acl -LiteralPath $Path
-$ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
 $operatorsSid = ([Security.Principal.NTAccount]::new($Operators)).Translate([Security.Principal.SecurityIdentifier]).Value
-$rules = @()
-foreach ($rule in $acl.Access) {
-    $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
-    $rules += [ordered]@{
-        sid = $sid
-        rights = [int64]$rule.FileSystemRights
-        allow = $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow
-        inherited = [bool]$rule.IsInherited
-        inherit_only = (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)
+$Paths = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+$results = @(
+    foreach ($Path in $Paths) {
+        $acl = Get-Acl -LiteralPath $Path
+        $rules = @(
+            foreach ($rule in $acl.Access) {
+                $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+                [ordered]@{
+                    sid = $sid
+                    rights = [int64]$rule.FileSystemRights
+                    allow = $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow
+                    inherited = [bool]$rule.IsInherited
+                    inherit_only = (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)
+                }
+            }
+        )
+        [ordered]@{
+            protected = [bool]$acl.AreAccessRulesProtected
+            owner_sid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            operators_sid = $operatorsSid
+            rules = $rules
+        }
     }
-}
-[ordered]@{
-    protected = [bool]$acl.AreAccessRulesProtected
-    owner_sid = $ownerSid
-    operators_sid = $operatorsSid
-    rules = $rules
-} | ConvertTo-Json -Compress -Depth 4
+)
+ConvertTo-Json -InputObject $results -Compress -Depth 4
 """
     ambiente_processo = os.environ.copy()
-    ambiente_processo["SISTEMA_PDV_ACL_PATH"] = os.fspath(caminho)
     ambiente_processo["SISTEMA_PDV_ACL_OPERATORS"] = grupo_operadores
     concluido = subprocess.run(
         [
@@ -2441,7 +3030,8 @@ foreach ($rule in $acl.Access) {
         ],
         capture_output=True,
         text=True,
-        timeout=30,
+        input=json.dumps([os.fspath(caminho) for caminho in caminhos]),
+        timeout=max(30, min(300, len(caminhos))),
         check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         env=ambiente_processo,
@@ -2452,20 +3042,30 @@ foreach ($rule in $acl.Access) {
         resultado = json.loads(concluido.stdout)
     except (json.JSONDecodeError, RecursionError) as erro:
         raise OSError("A inspeção da DACL produziu resultado inválido.") from erro
-    if not isinstance(resultado, dict):
+    if (
+        not isinstance(resultado, list)
+        or len(resultado) != len(caminhos)
+        or any(not isinstance(item, dict) for item in resultado)
+    ):
         raise OSError("A inspeção da DACL produziu resultado inválido.")
     return resultado
 
 
 def _powershell_windows_sistema() -> Path:
+    executavel = (
+        _diretorio_windows_sistema() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    if not executavel.is_file():
+        raise OSError("O Windows PowerShell do sistema não está disponível.")
+    return executavel
+
+
+def _diretorio_windows_sistema() -> Path:
     buffer = ctypes.create_unicode_buffer(32768)
     tamanho = ctypes.windll.kernel32.GetWindowsDirectoryW(buffer, len(buffer))
     if tamanho <= 0 or tamanho >= len(buffer):
         raise OSError("O diretório do Windows não pôde ser localizado.")
-    executavel = Path(buffer.value) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    if not executavel.is_file():
-        raise OSError("O Windows PowerShell do sistema não está disponível.")
-    return executavel
+    return Path(buffer.value) / "System32"
 
 
 def _raiz_coordenador(contexto: ContextoInstalacao) -> Path:
@@ -2543,7 +3143,19 @@ def _publicar_estado_manutencao(
     operacao_id: str,
     estado: EstadoAtualizacao,
 ) -> None:
-    documento = {
+    _substituir_json(
+        contexto.caminhos.estado_manutencao,
+        _documento_estado_manutencao(contexto, status, operacao_id, estado),
+    )
+
+
+def _documento_estado_manutencao(
+    contexto: ContextoInstalacao,
+    status: str,
+    operacao_id: str,
+    estado: EstadoAtualizacao,
+) -> dict:
+    return {
         "contract_version": CONTRATO_MANUTENCAO_VERSAO,
         "product_id": contexto.produto_id,
         "environment_id": contexto.ambiente_id,
@@ -2552,7 +3164,6 @@ def _publicar_estado_manutencao(
         "operation_id": operacao_id,
         "coordinator_state": estado.value,
     }
-    _substituir_json(contexto.caminhos.estado_manutencao, documento)
 
 
 def _publicar_bloqueio_operacao_existente(
@@ -2723,7 +3334,7 @@ def _nenhum_sistema_pdv_em_execucao() -> bool:
         return False
     resultado = subprocess.run(
         [
-            "tasklist.exe",
+            os.fspath(_diretorio_windows_sistema() / "tasklist.exe"),
             "/FI",
             "IMAGENAME eq Sistema-PDV.exe",
             "/FO",

@@ -130,6 +130,9 @@ class ResultadoVerificacaoPacote:
     integridade_comprovada: bool
     compatibilidade_declarada: bool
     atualizacao_coordenada_autorizada: bool
+    manifesto_sha256: str
+    assinatura_sha256: str
+    arquivos: tuple[tuple[str, int, str], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,6 +356,16 @@ def verificar_pacote_assinado(
         integridade_comprovada=True,
         compatibilidade_declarada=declaracao["declared"],
         atualizacao_coordenada_autorizada=False,
+        manifesto_sha256=hashlib.sha256(
+            serializar_json_canonico(manifesto) + b"\n"
+        ).hexdigest(),
+        assinatura_sha256=hashlib.sha256(
+            serializar_json_canonico(assinatura) + b"\n"
+        ).hexdigest(),
+        arquivos=tuple(
+            (item["path"], item["size"], item["sha256"])
+            for item in manifesto["files"]
+        ),
     )
 
 

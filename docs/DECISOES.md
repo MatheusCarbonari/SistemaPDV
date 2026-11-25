@@ -469,6 +469,15 @@
   recuperação automática; reinstalação e reparo continuam recusados pelo
   preflight quando existe identidade ou árvore anterior.
 
+- **DEC-068** — T60-C.4 publica em um único UUID mediante inventário assinado,
+  nova versão exclusiva e troca do seletor no mesmo volume NTFS. O diário
+  vincula o pacote original, a migração e a evidência final por SHA-256. A
+  conclusão depende da reinspeção das duas versões e da sincronização do
+  volume. Colisão, falha ou operação iniciada sem conclusão exigem revisão
+  administrativa em manutenção. O SQLite é revalidado imutavelmente, apenas
+  sem arquivos auxiliares. O pré-requisito C.4A e a âncora comercial vazia
+  continuam em vigor.
+
 ## Decisões que exigem cuidado
 - O código do produto pode ser alterado somente sem itens na venda em andamento;
   o mesmo bloqueio se aplica à forma de venda. A troca exige atenção ao cadastro

@@ -122,6 +122,25 @@ def validar_seletor_ativo(
         TAMANHO_MAXIMO_SELETOR,
         SeletorVersaoInvalidoError,
     )
+    return validar_documento_seletor(
+        raiz, documento, produto_id=produto_id, ambiente=ambiente,
+        ambiente_id=ambiente_id, instalacao_id=instalacao_id,
+        executavel_esperado=executavel_esperado,
+    )
+
+
+def validar_documento_seletor(
+    raiz_instalacao: Path,
+    documento: object,
+    *,
+    produto_id: str,
+    ambiente: str,
+    ambiente_id: str,
+    instalacao_id: str,
+    executavel_esperado: str | Path | None = None,
+) -> SelecaoPayload:
+    """Valida também uma cópia administrativa do seletor, sem ativá-la."""
+    raiz = _validar_diretorio_real(raiz_instalacao, SeletorVersaoInvalidoError)
     campos = {
         "contract_version",
         "product_id",

@@ -901,10 +901,53 @@ Binário Windows empacotado, arquivos de dados fora da instalação; instalador 
   logs e identidade em ProgramData não integram o inventário de programa nem a
   remoção de arquivos de Program Files.
 
+## Publicação coordenada do aplicativo — T60-C.4
+
+- A entrada administrativa recebe o UUID em `MIGRATION_COMPLETED`. Exige
+  elevação, mutex não abandonado, caixa encerrado, identidade e DACLs
+  comprovadas. A manutenção permanece fechada. A etapa usa o layout C.4A e
+  recusa instalações planas. O launcher e o host estável ficam fora da troca.
+- O diário fixa os SHA-256 do manifesto e da assinatura autenticados em C.1 e
+  da tentativa e evidência da migração em C.3. C.4 reabre e confere esses
+  documentos, o staging assinado e a validação independente de backup e
+  SQLite. Históricos anteriores sem esses vínculos exigem avaliação
+  administrativa. Para garantir leitura sem escrita, esta etapa recusa banco
+  ou backup com WAL, SHM ou journal presentes e preserva esses arquivos.
+- Sob `operations/<uuid>/publication`, a presença do diretório marca o início
+  exclusivo. `publication-attempt.json` vincula a migração, o pacote e os dois
+  seletores canônicos, incluindo seus hashes e as referências de inventário.
+  O payload é copiado por arquivos exclusivos para `versions/<version_id>`,
+  com tamanho, hash, caminho e DACL verificados. Apenas os arquivos assinados
+  de `Sistema-PDV/` são instalados. O inventário da versão é exclusivo em
+  `maintenance/integrity/<version_id>.json`.
+- O candidato ao seletor fica no mesmo diretório de `active-version.json` e
+  incorpora o novo inventário. Dados de arquivo são sincronizados antes da
+  troca em uma chamada `MoveFileExW`, sem permissão de cópia entre volumes.
+  Barreiras `FlushFileBuffers` em volumes locais NTFS protegem a ordem entre
+  evidências, preparação e troca. Falha em uma barreira impede a conclusão.
+- `publication-evidence.json` referencia a tentativa e o seletor observado.
+  A inspeção relê o diário, a migração, o pacote, o seletor e os inventários.
+  Pode observar a versão anterior ou a nova após uma interrupção, sem
+  transformar a observação em sucesso administrativo. A presença de
+  `evidencia` no resultado comprova a publicação física. Para continuar a
+  atualização, o consumidor deve consultar `continuidade_autorizada` em uma
+  inspeção atual sob exclusividade. Ela exige `APPLICATION_PUBLISHED` como
+  estado corrente, seletor `NEW`, evidência validada, evento vinculado a ela
+  e manutenção coerente sem bloqueio adicional. Um evento histórico seguido
+  de restrição preserva o diagnóstico. Uma falha tenta registrar
+  `publication-failure.json` e `RESTRICTED_MAINTENANCE` enquanto ainda detém o
+  mutex. Uma interrupção que impeça a escrita preserva a manutenção já não
+  operacional e o marcador de tentativa. Não há repetição, recuperação,
+  rollback, exclusão de versões, inicialização ou retorno a `IDLE`.
+
 ## Riscos e validações ainda necessários
 - Homologar em VM Windows limpa a instalação e desinstalação reais, ACLs entre
   contas, mutex entre sessões, encerramento abrupto e coexistência entre
   Produção e Homologação; os testes automatizados não substituem essa etapa.
+- Homologar C.4 em VM Windows elevada com volumes NTFS, contas operacionais e
+  desligamento abrupto antes e após a troca, inclusive na persistência das
+  evidências. O teste de arquivo bloqueado em NTFS e a inspeção automatizada
+  da sequência não substituem essa homologação.
 - Homologar também a migração T60-B.3 com conta operacional elevada, origem T59
   em WAL, junctions e reparse points reais, concorrência entre contas e sessões,
   interrupções em cada publicação, ACLs do histórico e reabertura do banco

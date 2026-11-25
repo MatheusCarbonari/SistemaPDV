@@ -1118,6 +1118,14 @@ divergente. Registro e atalhos permanecem no launcher. O host não oferece açã
 mutável e o ticket não implementa troca de versão, atualização de layout plano,
 migração, restauração, rollback, recuperação ou publicação do T60-C.4.
 
+**Publicação coordenada em revisão (T60-C.4).** A continuação do UUID em
+`MIGRATION_COMPLETED` preserva a versão instalada e prepara uma versão
+exclusiva do payload assinado. O seletor é substituído em NTFS após tentativa
+durável e verificação, com inspeção independente antes de
+`APPLICATION_PUBLISHED`. Uma falha mantém o bloqueio administrativo e
+preserva artefatos para revisão. Homologação Windows, saúde T60-C.5, retorno
+operacional e recuperação são etapas distintas.
+
 ### T61 — Teste de performance
 **Origem:** backlog original T50.
 **Entrega verificável:** Medições repetidas, limites e gargalos no hardware real.
