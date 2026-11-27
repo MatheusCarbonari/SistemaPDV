@@ -541,7 +541,7 @@ def _mover_sem_substituir_windows(temporario: Path, destino: Path) -> None:
 
 def _publicar(
     saude: Path, publicacao: VinculoPublicacaoSaude, nome: str, conteudo: bytes,
-    documentos: dict[str, DocumentoSaude],
+    documentos: dict[str, DocumentoSaude], verificar_acl,
 ) -> ResultadoPersistenciaSaude:
     etapa = EtapaPersistenciaSaude.ESCRITA
     temporario = saude / f".{nome}.{uuid4().hex}.tmp"
@@ -549,9 +549,13 @@ def _publicar(
     limite = _CONTRATOS[nome][1]
     try:
         diretorio = _diretorio_real(saude)
+        if verificar_acl is not None:
+            verificar_acl(saude)
         gravar_novo(temporario, conteudo)
         if _ler_bytes_arquivo(temporario, limite) != conteudo:
             raise ContratoSaudeError("Os bytes escritos divergem do documento canônico.")
+        if verificar_acl is not None:
+            verificar_acl(temporario)
         etapa = EtapaPersistenciaSaude.PUBLICACAO
         if not os.path.samestat(diretorio, _diretorio_real(saude)):
             raise ContratoSaudeError("O diretório de publicação mudou.")
@@ -564,6 +568,8 @@ def _publicar(
             or _ler_bytes_arquivo(destino, limite) != conteudo
         ):
             raise ContratoSaudeError("O documento publicado não pôde ser comprovado.")
+        if verificar_acl is not None:
+            verificar_acl(destino)
         inspecao, relidos = _ler_conjunto(saude, publicacao)
         if relidos != documentos or inspecao.situacao != _classificar_documentos(documentos, publicacao).situacao:
             raise ContratoSaudeError("Os documentos mudaram durante a publicação.")
@@ -572,7 +578,7 @@ def _publicar(
     return ResultadoPersistenciaSaude(True, etapa, hashlib.sha256(conteudo).hexdigest())
 
 
-def reservar_tentativa_saude(operacao: Path, tentativa: TentativaSaude) -> ResultadoPersistenciaSaude:
+def reservar_tentativa_saude(operacao: Path, tentativa: TentativaSaude, *, verificar_acl=None) -> ResultadoPersistenciaSaude:
     """Reserva única. Qualquer entrada preexistente em health impede nova reserva."""
     try:
         if type(tentativa) is not TentativaSaude:
@@ -587,11 +593,14 @@ def reservar_tentativa_saude(operacao: Path, tentativa: TentativaSaude) -> Resul
         saude.mkdir(exist_ok=False)
     except OSError:
         return ResultadoPersistenciaSaude(False, EtapaPersistenciaSaude.RESERVA)
-    return _publicar(saude, tentativa.publication, NOME_TENTATIVA, conteudo, {NOME_TENTATIVA: tentativa})
+    return _publicar(
+        saude, tentativa.publication, NOME_TENTATIVA, conteudo, {NOME_TENTATIVA: tentativa}, verificar_acl,
+    )
 
 
 def publicar_artefato_saude(
     operacao: Path, publicacao_esperada: VinculoPublicacaoSaude, documento: ExecucaoSaude | EvidenciaSaude | FalhaSaude,
+    *, verificar_acl=None,
 ) -> ResultadoPersistenciaSaude:
     """Persiste documento da tentativa atual. A exclusividade administrativa cabe ao chamador."""
     try:
@@ -610,4 +619,4 @@ def publicar_artefato_saude(
         _classificar_documentos(documentos, publicacao_esperada)
     except _ERROS_DOCUMENTAIS:
         return ResultadoPersistenciaSaude(False, EtapaPersistenciaSaude.VALIDACAO)
-    return _publicar(saude, publicacao_esperada, nome, conteudo, documentos)
+    return _publicar(saude, publicacao_esperada, nome, conteudo, documentos, verificar_acl)

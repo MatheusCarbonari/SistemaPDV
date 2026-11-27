@@ -166,7 +166,9 @@ def test_imagem_real_no_appcontainer_recusa_canal_e_host_forjados(appcontainer, 
     monkeypatch.setattr(win, "canal_pedido", lambda: win._abrir_canal_pedido("D:P(A;;GA;;;OW)"))
     monkeypatch.setattr(win, "canal_resposta", lambda: win._abrir_canal_resposta("D:P(A;;GA;;;OW)"))
     with pytest.raises(DiagnosticoPublicadoError, match="código 41"):
-        _supervisionar(win, imagem, vinculo, _identificar_imagem(imagem, resumo), win.current(), sid, sid_texto)
+        _supervisionar(
+            win, imagem, vinculo, _identificar_imagem(imagem, resumo), win.current(), sid, sid_texto, nonce=bytes(32),
+        )
 
 
 def test_supervisor_terminado_encerra_imagem_real_ainda_suspensa(appcontainer):
@@ -208,7 +210,7 @@ def test_diagnostico_autenticado_no_payload_real_em_vm_elevada(appcontainer, tmp
     condutor = tmp_path / "condutor.py"
     condutor.write_text(
         '''from pathlib import Path
-import hashlib, json, sys
+import hashlib, json, secrets, sys
 from uuid import uuid4
 from database.contrato_estrutura import VERSAO_ESQUEMA, impressao_digital_contrato_estrutura
 from services import diagnostico_win32 as win
@@ -224,10 +226,10 @@ sid = win.P()
 converter = win.api(win.ADVAPI, "ConvertStringSidToSidW", win.BOOL, win.W.LPCWSTR, ctypes.POINTER(win.P))
 win.exigir(converter(sys.argv[2], ctypes.byref(sid)))
 try:
-    resposta, _, codigo = _supervisionar(win, imagem, vinculo, _identificar_imagem(imagem, resumo),
-                                        win.current(), sid, sys.argv[2])
-    print(json.dumps(resposta))
-    raise SystemExit(codigo)
+    resultado = _supervisionar(win, imagem, vinculo, _identificar_imagem(imagem, resumo),
+                               win.current(), sid, sys.argv[2], nonce=secrets.token_bytes(32))
+    print(json.dumps({"plataforma_qt": resultado.plataforma_qt}))
+    raise SystemExit(resultado.codigo_saida)
 finally:
     win.local_free(sid)
 ''', encoding="utf-8",

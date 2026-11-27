@@ -304,6 +304,8 @@ class ArtefatoPublicacaoValidado:
     sha256_imagem: str
     sha256_seletor: str
     sha256_evidencia: str
+    sha256_manifesto: str
+    sha256_assinatura: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -1606,6 +1608,7 @@ def _inspecionar_publicacao(contexto, diretorio, estado, verificar_acl):
         artefato = ArtefatoPublicacaoValidado(
             candidato, pacote.versao_aplicativo_destino, pacote.versao_schema_destino,
             imagem["sha256"], hash_seletor, sha256_documento(evidencia),
+            pacote.manifesto_sha256, pacote.assinatura_sha256,
         )
     return ResultadoPublicacaoAplicacao(
         operacao_id, estado_atual, observado, evidencia_path, conclusao_confirmada, artefato,

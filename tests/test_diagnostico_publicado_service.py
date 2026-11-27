@@ -1,6 +1,6 @@
 """Cadeia T60-C.4 e fronteiras do diagnóstico, com uma instalação fictícia por teste."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import asdict, replace
 import hashlib
@@ -16,10 +16,11 @@ import main
 import maintenance_host
 from services import diagnostico_publicado_service as diagnostico
 from services import entrada_diagnostico_service as entrada
+from services import evidencia_saude_service as saude
 from services.protocolo_diagnostico_service import (
     ARGUMENTO_DIAGNOSTICO, CHECKS, CODIGO_RECUSA_DIAGNOSTICO, VARIAVEIS_CANAL,
     IdentidadeProcessoDiagnostico, RespostaDiagnosticaUnica, VinculoDiagnostico,
-    criar_pedido, enquadrar, validar_pedido,
+    criar_pedido, decodificar, enquadrar, validar_pedido,
 )
 from tests.test_publicacao_aplicacao_service import (
     BackendMutexMemoria, _avancar, _opcoes, _seletor, operacao,
@@ -47,34 +48,289 @@ def _arquivos(contexto):
     }
 
 
-def test_diagnostico_reutiliza_um_mutex_preserva_instalacao_e_vincula_publicacao(publicada, monkeypatch):
+@pytest.fixture
+def supervisor_simulado(publicada, monkeypatch, tmp_path):
     fixture, artefato = publicada
-    contexto, preparacao, _, _ = fixture
+    pasta = fixture[1].diario.parent / saude.NOME_DIRETORIO_SAUDE
+    imagem = artefato.selecao.executavel
+    nonce = bytes(range(32))
     backend = BackendMutexMemoria()
+    eventos = []
+    simulacao = SimpleNamespace(
+        pasta=pasta, nonce=nonce, backend=backend, eventos=eventos, pedido=None,
+        timeout=False, forjar=False, interromper=False, falha_encerramento=False,
+    )
 
-    def executar(ctx, imagem, vinculo, identidade):
-        assert len(backend.adquiridos) == 1 and not backend.liberados
-        assert ctx == contexto and imagem == artefato.selecao.executavel
-        assert vinculo.operacao_id == preparacao.operacao_id
-        assert vinculo.sha256_publicacao == artefato.sha256_evidencia
-        assert vinculo.sha256_seletor == artefato.sha256_seletor
-        assert vinculo.sha256_imagem == artefato.sha256_imagem
-        assert identidade.arquivo == imagem.stat().st_ino
-        assert not any("caminho" in chave for chave in asdict(vinculo))
-        return diagnostico.ResultadoDiagnosticoPublicado(
-            vinculo, identidade, 1, IdentidadeProcessoDiagnostico(12, 34), tuple(sorted(CHECKS)),
-            0, "3.50.4", "offscreen", ("cobertura de teste",),
-        )
+    def registrar(evento):
+        assert len(backend.adquiridos) == 1
+        assert not backend.liberados
+        eventos.append(evento)
 
-    monkeypatch.setattr(diagnostico, "_executar_isolado", executar)
+    @contextmanager
+    def job():
+        registrar("job aberto")
+        try:
+            yield 1
+        finally:
+            registrar("job fechado")
+
+    def criar(executavel, args, ambiente, sid, handles, objeto_job):
+        registrar("filho criado")
+        assert eventos.index("reserva relida") < eventos.index("filho criado")
+        assert executavel == imagem and args == [ARGUMENTO_DIAGNOSTICO]
+        assert sid == 23 and handles == (2, 3, 4) and objeto_job == 1
+        assert nonce.hex() not in str(ambiente)
+        tentativa_bytes = (pasta / saude.NOME_TENTATIVA).read_bytes()
+        assert nonce.hex().encode() not in tentativa_bytes
+        return SimpleNamespace(processo=10, thread=11, pid=12)
+
+    def enviar(_, quadro):
+        registrar("pedido IPC")
+        simulacao.pedido = decodificar(quadro)
+        assert simulacao.pedido["nonce"] == nonce.hex()
+
+    def receber(_):
+        registrar("resposta IPC")
+        pedido = simulacao.pedido
+        if simulacao.forjar:
+            pedido = {**pedido, "nonce": "f" * 64}
+        return enquadrar({
+            "pedido": pedido, "verificacoes": sorted(CHECKS),
+            "versao_sqlite": "3.50.4", "plataforma_qt": "offscreen",
+        })
+
+    def esperar(_, timeout):
+        if simulacao.interromper and "interrupção" not in eventos:
+            registrar("interrupção")
+            raise KeyboardInterrupt
+        if simulacao.falha_encerramento or (
+            timeout and (simulacao.timeout or simulacao.interromper) and "job terminado" not in eventos
+        ):
+            return 258
+        return 0
+
+    def membros(_):
+        if (simulacao.timeout or simulacao.interromper) and "job terminado" not in eventos:
+            return (12,)
+        return ()
+
+    duplicados = iter((2, 3, 4))
+    win = SimpleNamespace(
+        perfil=lambda _: nullcontext((23, "S-1-15-2-1-2-3-4-5-6-7")),
+        loopback_isento=lambda _: False,
+        caminho_sistema=lambda _: tmp_path / "Windows/System32/kernel32.dll",
+        job=job, canal_pedido=lambda: nullcontext((30, 31)), canal_resposta=lambda: (50, 51),
+        duplicar_para_filho=lambda *_: nullcontext(next(duplicados)), handle=nullcontext,
+        LER_PIPE=1, ESCREVER_PIPE=2, QUERY_PROCESS=3, criar_suspenso=criar,
+        comprovar_associacao=lambda *_: registrar("job associado"), token=lambda _: {},
+        comprovar_token=lambda *_: registrar("token comprovado"), imagem_processo=lambda _: imagem,
+        nascimento=lambda handle: 100 + handle, enviar_quadro=enviar, retomar=lambda _: registrar("filho retomado"),
+        TIMEOUT=258, wait=esperar, membros=membros, codigo_saida=lambda _: 0, receber_quadro=receber,
+        encerrar_job=lambda _: registrar("job terminado"),
+    )
+    reservar = saude.reservar_tentativa_saude
+
+    def reservar_e_observar(*args, **kwargs):
+        recibo = reservar(*args, **kwargs)
+        if recibo.comprovada:
+            registrar("reserva relida")
+        return recibo
+
+    monkeypatch.setattr(diagnostico, "DIAGNOSTICO_HOMOLOGADO", True)
+    monkeypatch.setattr(diagnostico, "secrets", SimpleNamespace(token_bytes=lambda n: nonce[:n]))
+    monkeypatch.setattr(diagnostico, "_validar_host_supervisor", lambda _: (win, 22))
+    monkeypatch.setattr(diagnostico, "_validar_acessos_appcontainer", lambda *_: registrar("acessos comprovados"))
+    monkeypatch.setattr(diagnostico, "obter_local_app_data_confiavel", lambda: tmp_path)
+    monkeypatch.setattr(saude, "sincronizar_volume_windows", lambda _: registrar("sincronização"))
+    monkeypatch.setattr(saude, "reservar_tentativa_saude", reservar_e_observar)
     if sys.platform != "win32":
         monkeypatch.setattr(diagnostico, "_fixar_leitura", lambda _: nullcontext())
+        monkeypatch.setattr(saude, "_mover_sem_substituir_windows", os.rename)
+    return simulacao
+
+
+def test_diagnostico_reutiliza_um_mutex_preserva_instalacao_e_vincula_publicacao(publicada, supervisor_simulado):
+    fixture, artefato = publicada
+    contexto, preparacao, _, _ = fixture
+    sim = supervisor_simulado
     antes = _arquivos(contexto)
-    resultado = _diagnosticar(fixture, backend_mutex=backend)
-    assert resultado.codigo_saida == 0 and resultado.verificacoes == tuple(sorted(CHECKS))
-    assert backend.liberados == [backend.adquiridos[0][2]]
-    assert _arquivos(contexto) == antes
+    resultado = _diagnosticar(fixture, backend_mutex=sim.backend)
+    depois = _arquivos(contexto)
+    assert {caminho: resumo for caminho, resumo in depois.items() if caminho.parent != sim.pasta} == antes
+    assert set(caminho.name for caminho in sim.pasta.iterdir()) == {saude.NOME_TENTATIVA, saude.NOME_EXECUCAO}
+    assert resultado.exit_code == 0 and resultado.checks == tuple(sorted(CHECKS)) and resultado.job_empty
+    assert resultado.process == saude.IdentidadeProcessoSaude(12, 110)
+    assert resultado.supervisor == saude.IdentidadeProcessoSaude(os.getpid(), 122)
+    assert sim.eventos.count("sincronização") == 2
+    assert sim.eventos[-2:] == ["job fechado", "sincronização"]
+    assert len(sim.backend.adquiridos) == 1 and sim.backend.liberados == [sim.backend.adquiridos[0][2]]
+    tentativa = saude.desserializar_documento_saude(saude.NOME_TENTATIVA, (sim.pasta / saude.NOME_TENTATIVA).read_bytes())
+    inspecao = saude.inspecionar_artefatos_saude(sim.pasta.parent, tentativa.publication)
+    assert inspecao.situacao is saude.SituacaoDocumentalSaude.EXECUCAO_SEM_EVIDENCIA
+    assert inspecao.execucao == resultado
+    saude.validar_nonce_execucao_saude(tentativa, resultado, sim.nonce)
+    assert tentativa.publication.operation_id == preparacao.operacao_id
+    assert tentativa.publication.image.sha256 == artefato.sha256_imagem
+    assert tentativa.publication.selector_sha256 == artefato.sha256_seletor
+    assert tentativa.publication.publication_evidence_sha256 == artefato.sha256_evidencia
+    assert tentativa.publication.package_manifest_sha256 == artefato.sha256_manifesto
+    assert tentativa.publication.package_signature_sha256 == artefato.sha256_assinatura
+    assert tentativa.publication.inventory_sha256 == artefato.selecao.sha256_integridade
+    assert tentativa.publication.schema_contract_sha256 == sim.pedido["vinculo"]["sha256_estrutura"]
+    estado = diagnostico.coordenador.inspecionar_diario_atualizacao(contexto, preparacao.operacao_id)
+    assert estado["state"] == "APPLICATION_PUBLISHED"
+    assert tentativa.publication.publication_event_sha256 == estado["last_event_sha256"]
+    assert tentativa.publication.publication_event_sequence == estado["sequence"]
     assert not hasattr(resultado, "continuidade_autorizada")
+
+
+@pytest.mark.parametrize("tipo", ["vazio", "truncado"])
+def test_tentativa_preexistente_impede_reexecucao(publicada, supervisor_simulado, tipo):
+    sim = supervisor_simulado
+    sim.pasta.mkdir()
+    if tipo == "truncado":
+        (sim.pasta / saude.NOME_TENTATIVA).write_bytes(b"{")
+    antes = _arquivos(publicada[0][0])
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="Já existe"):
+        _diagnosticar(publicada[0], backend_mutex=sim.backend)
+    assert not sim.eventos and _arquivos(publicada[0][0]) == antes
+
+
+def test_diagnostico_desabilitado_nao_reserva(publicada, monkeypatch):
+    fixture, _ = publicada
+    backend = BackendMutexMemoria()
+    antes = _arquivos(fixture[0])
+    monkeypatch.setattr(saude, "reservar_tentativa_saude", lambda *_: pytest.fail("reservou tentativa"))
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="indisponível"):
+        _diagnosticar(fixture, backend_mutex=backend)
+    assert not backend.adquiridos
+    assert _arquivos(fixture[0]) == antes
+
+
+def test_reserva_visivel_sem_sincronizacao_impede_criacao_do_filho(publicada, supervisor_simulado, monkeypatch):
+    sim = supervisor_simulado
+
+    def falhar(_):
+        raise OSError("sincronização não comprovada")
+
+    monkeypatch.setattr(saude, "sincronizar_volume_windows", falhar)
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="reserva da tentativa"):
+        _diagnosticar(publicada[0], backend_mutex=sim.backend)
+    assert not sim.eventos
+    assert {caminho.name for caminho in sim.pasta.iterdir()} == {saude.NOME_TENTATIVA}
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="Já existe"):
+        _diagnosticar(publicada[0])
+
+
+@pytest.mark.parametrize("cenario,codigo", [("timeout", "TIMEOUT"), ("forjar", "RESPONSE_REJECTED")])
+def test_falha_autenticacao_ou_timeout_registrada_apos_encerramento(publicada, supervisor_simulado, cenario, codigo):
+    sim = supervisor_simulado
+    setattr(sim, cenario, True)
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError):
+        _diagnosticar(publicada[0], backend_mutex=sim.backend)
+    if cenario == "timeout":
+        assert sim.eventos.index("job terminado") < sim.eventos.index("job fechado")
+    assert sim.eventos[-2:] == ["job fechado", "sincronização"]
+    assert {caminho.name for caminho in sim.pasta.iterdir()} == {saude.NOME_TENTATIVA, saude.NOME_FALHA}
+    falha = saude.desserializar_documento_saude(saude.NOME_FALHA, (sim.pasta / saude.NOME_FALHA).read_bytes())
+    assert falha.stage == "EXECUTION" and falha.error_code == codigo and falha.run_sha256 is None
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="Já existe"):
+        _diagnosticar(publicada[0])
+
+
+def test_encerramento_incerto_impede_registro_de_falha(publicada, supervisor_simulado):
+    sim = supervisor_simulado
+    sim.timeout = sim.falha_encerramento = True
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="saída do processo raiz"):
+        _diagnosticar(publicada[0], backend_mutex=sim.backend)
+    assert sim.eventos[-2:] == ["job terminado", "job fechado"]
+    assert {caminho.name for caminho in sim.pasta.iterdir()} == {saude.NOME_TENTATIVA}
+
+
+def test_acl_incerta_da_tentativa_impede_registro_de_falha(publicada, supervisor_simulado):
+    sim = supervisor_simulado
+    sim.forjar = True
+    acl_valida = _opcoes()["verificar_acl_administrativa"]
+
+    def verificar(caminho, grupo):
+        if caminho.name == saude.NOME_TENTATIVA and "job fechado" in sim.eventos:
+            return {}
+        return acl_valida(caminho, grupo)
+
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError):
+        _diagnosticar(publicada[0], backend_mutex=sim.backend, verificar_acl_administrativa=verificar)
+    assert sim.eventos[-1] == "job fechado"
+    assert {caminho.name for caminho in sim.pasta.iterdir()} == {saude.NOME_TENTATIVA}
+
+
+def test_publicacao_revalidada_apos_execucao(publicada, supervisor_simulado, monkeypatch):
+    sim = supervisor_simulado
+    fixture, _ = publicada
+    executar = diagnostico._executar_isolado
+
+    def adulterar(*args):
+        resultado = executar(*args)
+        _seletor(fixture).write_bytes(b"seletor alterado por teste")
+        return resultado
+
+    monkeypatch.setattr(diagnostico, "_executar_isolado", adulterar)
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError):
+        _diagnosticar(fixture, backend_mutex=sim.backend)
+    assert sim.eventos[-1] == "job fechado"
+    assert {caminho.name for caminho in sim.pasta.iterdir()} == {saude.NOME_TENTATIVA}
+
+
+def test_interrupcao_durante_supervisao_drena_job_sem_reexecutar(publicada, supervisor_simulado):
+    sim = supervisor_simulado
+    sim.interromper = True
+    with pytest.raises(KeyboardInterrupt):
+        _diagnosticar(publicada[0], backend_mutex=sim.backend)
+    assert sim.eventos[-3:] == ["interrupção", "job terminado", "job fechado"]
+    assert {caminho.name for caminho in sim.pasta.iterdir()} == {saude.NOME_TENTATIVA}
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="Já existe"):
+        _diagnosticar(publicada[0])
+
+
+@pytest.mark.parametrize("alterar", [
+    {"plataforma_qt": "qwindows"}, {"nonce_sha256": "f" * 64}, {"job_vazio": False},
+    {"supervisor": IdentidadeProcessoDiagnostico(12, 110)},
+])
+def test_registro_tecnico_incompativel_e_recusado(publicada, supervisor_simulado, monkeypatch, alterar):
+    sim = supervisor_simulado
+    supervisionar = diagnostico._supervisionar
+
+    def incompatibilidade(*args, **kwargs):
+        return replace(supervisionar(*args, **kwargs), **alterar)
+
+    monkeypatch.setattr(diagnostico, "_supervisionar", incompatibilidade)
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError):
+        _diagnosticar(publicada[0], backend_mutex=sim.backend)
+    assert {caminho.name for caminho in sim.pasta.iterdir()} == {saude.NOME_TENTATIVA, saude.NOME_FALHA}
+    falha = saude.desserializar_documento_saude(saude.NOME_FALHA, (sim.pasta / saude.NOME_FALHA).read_bytes())
+    assert falha.stage == "AFTER_EXECUTION" and falha.error_code == "VALIDATION_FAILED"
+
+
+def test_registro_visivel_sem_sincronizacao_nao_e_aceito(publicada, supervisor_simulado, monkeypatch):
+    sim = supervisor_simulado
+    sincronizar = saude.sincronizar_volume_windows
+
+    def falhar_registro(pasta):
+        if (pasta / saude.NOME_EXECUCAO).exists():
+            raise OSError("sincronização do registro não comprovada")
+        sincronizar(pasta)
+
+    monkeypatch.setattr(saude, "sincronizar_volume_windows", falhar_registro)
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="registro técnico da execução"):
+        _diagnosticar(publicada[0], backend_mutex=sim.backend)
+    assert sim.eventos[-1] == "job fechado"
+    assert {caminho.name for caminho in sim.pasta.iterdir()} == {saude.NOME_TENTATIVA, saude.NOME_EXECUCAO}
+    tentativa = saude.desserializar_documento_saude(saude.NOME_TENTATIVA, (sim.pasta / saude.NOME_TENTATIVA).read_bytes())
+    assert (
+        saude.inspecionar_artefatos_saude(sim.pasta.parent, tentativa.publication).situacao
+        is saude.SituacaoDocumentalSaude.EXECUCAO_SEM_EVIDENCIA
+    )
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="Já existe"):
+        _diagnosticar(publicada[0])
 
 
 @pytest.mark.parametrize("adulteracao", ["imagem", "dll", "seletor", "schema", "extras", "staging"])
@@ -114,6 +370,8 @@ def test_recusa_auxiliares_sem_abrir_sqlite(publicada, monkeypatch, sufixo):
 
 
 def _recusar_processo(monkeypatch):
+    monkeypatch.setattr(diagnostico, "DIAGNOSTICO_HOMOLOGADO", True)
+    monkeypatch.setattr(diagnostico, "_validar_host_supervisor", lambda _: pytest.fail("alcançou o supervisor"))
     monkeypatch.setattr(diagnostico, "_executar_isolado", lambda *_: pytest.fail("criou processo"))
     if sys.platform != "win32":
         monkeypatch.setattr(diagnostico, "_fixar_leitura", lambda _: nullcontext())
@@ -174,7 +432,7 @@ def test_host_elevado_continua_indisponivel_ate_homologacao(monkeypatch, capsys)
     assert maintenance_host.main() == 5
     assert "indisponível" in capsys.readouterr().err
     with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="indisponível"):
-        diagnostico._executar_isolado(None, None, None, None)
+        diagnostico._executar_isolado(None, None, None, None, None, None, None)
 
 
 @pytest.mark.parametrize("mascara,exigir_rx", [(0, True), (0x20089, True), (0x200AB, True), (0x40000, False)])
@@ -290,7 +548,9 @@ def test_supervisao_recusa_sem_fallback_e_drena(troca, tmp_path, monkeypatch, fa
     )
     monkeypatch.setattr(diagnostico, "obter_local_app_data_confiavel", lambda: tmp_path)
     with pytest.raises((OSError, ValueError, diagnostico.DiagnosticoPublicadoError)):
-        diagnostico._supervisionar(win, imagem, vinculo, identidade, 22, 23, pedido["sid"], timeout=0.01)
+        diagnostico._supervisionar(
+            win, imagem, vinculo, identidade, 22, 23, pedido["sid"], nonce=bytes(32), timeout=0.01,
+        )
     assert marcadores == {
         "criar": 1,
         "retomar": int(falha in {"timeout", "crash", "descendente"}),

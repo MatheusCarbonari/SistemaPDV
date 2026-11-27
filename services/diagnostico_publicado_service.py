@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -9,9 +10,11 @@ import secrets
 import stat
 import sys
 import time
+from uuid import uuid4
 
 from database.migracoes import identificar_estrutura_validada
 from services import coordenador_atualizacao_service as coordenador
+from services import evidencia_saude_service as saude
 from services.contexto_instalacao_service import ContextoInstalacao, obter_local_app_data_confiavel
 from services.protocolo_diagnostico_service import (
     ARGUMENTO_DIAGNOSTICO, CONTRATO_DIAGNOSTICO, DIAGNOSTICO_HOMOLOGADO, VARIAVEIS_CANAL,
@@ -21,6 +24,12 @@ from services.protocolo_diagnostico_service import (
 
 class DiagnosticoPublicadoError(RuntimeError):
     """A prova técnica falhou ou suas pré-condições não foram comprovadas."""
+
+
+class _FalhaExecucaoComprovada(DiagnosticoPublicadoError):
+    def __init__(self, codigo: str, mensagem: str):
+        super().__init__(mensagem)
+        self.codigo = codigo
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,54 +45,155 @@ class ResultadoDiagnosticoPublicado:
     vinculo: VinculoDiagnostico
     executavel: IdentidadeExecutavelDiagnostico
     contrato: int
+    nonce_sha256: str
+    supervisor: IdentidadeProcessoDiagnostico
     processo: IdentidadeProcessoDiagnostico
     verificacoes: tuple[str, ...]
     codigo_saida: int
-    versao_sqlite: str
     plataforma_qt: str
-    limitacoes: tuple[str, ...]
+    job_vazio: bool
+    iniciado_em_utc: str
+    concluido_em_utc: str
 
 
 def diagnosticar_aplicacao_publicada(
     contexto: ContextoInstalacao, operacao_id: str, *, verificar_administrador=None,
     verificar_aplicativo_encerrado=None, backend_mutex=None, verificar_acl_administrativa=None,
-) -> ResultadoDiagnosticoPublicado:
-    """Retorna somente um diagnóstico técnico em memória, sob a exclusividade de C.4."""
+) -> saude.ExecucaoSaude:
+    """Reserva e registra uma única execução técnica. Não autoriza transições."""
+    _exigir_homologacao()
     try:
-        with coordenador._exclusividade_inspecao_publicacao(
-            contexto, operacao_id, verificar_administrador, verificar_aplicativo_encerrado,
-            backend_mutex, verificar_acl_administrativa,
-        ) as verificar_acl:
+        with (
+            coordenador._exclusividade_inspecao_publicacao(
+                contexto, operacao_id, verificar_administrador, verificar_aplicativo_encerrado,
+                backend_mutex, verificar_acl_administrativa,
+            ) as verificar_acl,
+            ExitStack() as leituras,
+        ):
             diretorio, estado = coordenador._contexto_publicacao(contexto, operacao_id, verificar_acl)
             if estado["state"] != coordenador.EstadoAtualizacao.APPLICATION_PUBLISHED.value:
                 raise DiagnosticoPublicadoError("O estado da operação não autoriza diagnóstico.")
+            pasta_saude = diretorio / saude.NOME_DIRETORIO_SAUDE
+            if os.path.lexists(pasta_saude):
+                raise DiagnosticoPublicadoError("Já existe uma tentativa de saúde para esta operação.")
             banco = contexto.caminhos.banco
             coordenador._validar_origem_sqlite_administrativa(contexto)
-            with _fixar_leitura(banco):
-                snapshot = _snapshot_banco(banco)
-                publicacao = coordenador._inspecionar_publicacao(contexto, diretorio, estado, verificar_acl)
-                artefato = publicacao.artefato
-                if not publicacao.continuidade_autorizada or publicacao.seletor_observado != "NEW" or artefato is None:
-                    raise DiagnosticoPublicadoError("O seletor e a cadeia de publicação não foram autorizados.")
-                vinculo = _vincular(contexto, operacao_id, artefato)
-                selecao = artefato.selecao
-                with _fixar_leitura(selecao.executavel):
-                    identidade = _identificar_imagem(selecao.executavel, artefato.sha256_imagem)
-                    resultado = _executar_isolado(contexto, selecao.executavel, vinculo, identidade)
-                    if _identificar_imagem(selecao.executavel, artefato.sha256_imagem) != identidade:
-                        raise DiagnosticoPublicadoError("A imagem selecionada mudou durante o diagnóstico.")
-                    if _snapshot_banco(banco) != snapshot:
-                        raise DiagnosticoPublicadoError("A quiescência do SQLite deixou de ser comprovada.")
-                    atual = coordenador._inspecionar_publicacao(contexto, diretorio, estado, verificar_acl)
-                    if not atual.continuidade_autorizada or atual.artefato != artefato:
-                        raise DiagnosticoPublicadoError("A publicação mudou durante o diagnóstico.")
-                    if _snapshot_banco(banco) != snapshot:
-                        raise DiagnosticoPublicadoError("A quiescência do SQLite deixou de ser comprovada.")
-                    return resultado
+            leituras.enter_context(_fixar_leitura(banco))
+            snapshot = _snapshot_banco(banco)
+            publicacao = coordenador._inspecionar_publicacao(contexto, diretorio, estado, verificar_acl)
+            artefato = publicacao.artefato
+            if not publicacao.continuidade_autorizada or publicacao.seletor_observado != "NEW" or artefato is None:
+                raise DiagnosticoPublicadoError("O seletor e a cadeia de publicação não foram autorizados.")
+            vinculo = _vincular(contexto, operacao_id, artefato)
+            imagem = artefato.selecao.executavel
+            leituras.enter_context(_fixar_leitura(imagem))
+            identidade = _identificar_imagem(imagem, artefato.sha256_imagem)
+            win, supervisor = _validar_host_supervisor(contexto)
+            publicacao_saude = _vinculo_publicacao_saude(vinculo, artefato, identidade, estado)
+            nonce = secrets.token_bytes(32)
+            tentativa = saude.TentativaSaude(
+                saude.VERSAO_CONTRATO_SAUDE, publicacao_saude, str(uuid4()),
+                saude.compromisso_nonce_saude(nonce), saude.POLITICA_TECNICA_OFFSCREEN, _agora_utc(),
+            )
+
+            def verificar_acl_saude(caminho):
+                try:
+                    coordenador._acls_publicacao(contexto, verificar_acl, diretorio, (caminho,))
+                except coordenador.CoordenadorAtualizacaoError as erro:
+                    raise saude.ContratoSaudeError("A ACL do artefato de saúde não foi comprovada.") from erro
+
+            def confirmar_publicacao_e_acls():
+                if _identificar_imagem(imagem, vinculo.sha256_imagem) != identidade:
+                    raise DiagnosticoPublicadoError("A imagem selecionada mudou durante o diagnóstico.")
+                if _snapshot_banco(banco) != snapshot:
+                    raise DiagnosticoPublicadoError("A quiescência do SQLite deixou de ser comprovada.")
+                atual = coordenador._inspecionar_publicacao(contexto, diretorio, estado, verificar_acl)
+                if not atual.continuidade_autorizada or atual.artefato != artefato:
+                    raise DiagnosticoPublicadoError("A publicação mudou durante o diagnóstico.")
+                if _vincular(contexto, operacao_id, artefato) != vinculo or _snapshot_banco(banco) != snapshot:
+                    raise DiagnosticoPublicadoError("O vínculo do SQLite deixou de ser comprovado.")
+                verificar_acl_saude(pasta_saude)
+                verificar_acl_saude(pasta_saude / saude.NOME_TENTATIVA)
+
+            recibo = saude.reservar_tentativa_saude(diretorio, tentativa, verificar_acl=verificar_acl_saude)
+            _exigir_recibo(recibo, tentativa, "reserva da tentativa")
+            try:
+                resultado = _executar_isolado(contexto, imagem, vinculo, identidade, win, supervisor, nonce)
+            except _FalhaExecucaoComprovada as falha:
+                confirmar_publicacao_e_acls()
+                _registrar_falha(diretorio, tentativa, "EXECUTION", falha.codigo, verificar_acl_saude)
+                raise
+            confirmar_publicacao_e_acls()
+            try:
+                execucao = _registro_execucao(tentativa, resultado, vinculo, identidade, nonce)
+            except saude.ContratoSaudeError:
+                _registrar_falha(diretorio, tentativa, "AFTER_EXECUTION", "VALIDATION_FAILED", verificar_acl_saude)
+                raise
+            recibo = saude.publicar_artefato_saude(
+                diretorio, publicacao_saude, execucao, verificar_acl=verificar_acl_saude,
+            )
+            _exigir_recibo(recibo, execucao, "registro técnico da execução")
+            return execucao
     except DiagnosticoPublicadoError:
         raise
     except Exception as erro:
         raise DiagnosticoPublicadoError("O diagnóstico publicado não pôde ser comprovado.") from erro
+
+
+def _agora_utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _vinculo_publicacao_saude(vinculo, artefato, identidade, estado):
+    return saude.VinculoPublicacaoSaude(
+        operation_id=vinculo.operacao_id, product_id=vinculo.produto_id, environment=vinculo.ambiente,
+        environment_id=vinculo.ambiente_id, installation_id=vinculo.instalacao_id,
+        package_id=vinculo.pacote_id, build_id=vinculo.build, application_version=artefato.versao,
+        version_id=artefato.selecao.identificador_versao, package_manifest_sha256=artefato.sha256_manifesto,
+        package_signature_sha256=artefato.sha256_assinatura, selector_sha256=vinculo.sha256_seletor,
+        inventory_sha256=artefato.selecao.sha256_integridade, publication_evidence_sha256=vinculo.sha256_publicacao,
+        publication_event_sequence=estado["sequence"], publication_event_sha256=estado["last_event_sha256"],
+        schema_version=vinculo.versao_schema, schema_contract_sha256=vinculo.sha256_estrutura,
+        image=_imagem_saude(vinculo.sha256_imagem, identidade),
+    )
+
+
+def _imagem_saude(sha256, identidade):
+    return saude.IdentidadeImagemSaude(sha256, identidade.dispositivo, identidade.arquivo, identidade.tamanho)
+
+
+def _registro_execucao(tentativa, resultado, vinculo, identidade, nonce):
+    if resultado.vinculo != vinculo or resultado.executavel != identidade:
+        raise saude.ContratoSaudeError("O supervisor observou uma publicação ou imagem diferente.")
+    execucao = saude.ExecucaoSaude(
+        saude.VERSAO_CONTRATO_SAUDE, saude.referencia_tentativa_saude(tentativa), resultado.nonce_sha256,
+        tentativa.policy, resultado.contrato, _imagem_saude(resultado.vinculo.sha256_imagem, resultado.executavel),
+        saude.IdentidadeProcessoSaude(resultado.supervisor.pid, resultado.supervisor.nascimento),
+        saude.IdentidadeProcessoSaude(resultado.processo.pid, resultado.processo.nascimento),
+        resultado.verificacoes, resultado.plataforma_qt, resultado.codigo_saida, resultado.job_vazio,
+        resultado.iniciado_em_utc, resultado.concluido_em_utc,
+    )
+    saude.validar_nonce_execucao_saude(tentativa, execucao, nonce)
+    return execucao
+
+
+def _exigir_recibo(recibo, documento, descricao):
+    if (
+        recibo.comprovada is not True or recibo.etapa is not saude.EtapaPersistenciaSaude.RELEITURA
+        or recibo.sha256 != saude.sha256_documento_saude(documento)
+    ):
+        raise DiagnosticoPublicadoError(f"Persistência não comprovada para {descricao}.")
+
+
+def _registrar_falha(diretorio, tentativa, etapa, codigo, verificar_acl):
+    inspecao = saude.inspecionar_artefatos_saude(diretorio, tentativa.publication)
+    if inspecao.situacao is not saude.SituacaoDocumentalSaude.TENTATIVA_SEM_EXECUCAO or inspecao.tentativa != tentativa:
+        return
+    falha = saude.FalhaSaude(
+        saude.VERSAO_CONTRATO_SAUDE, saude.referencia_tentativa_saude(tentativa),
+        None, etapa, codigo, _agora_utc(),
+    )
+    saude.publicar_artefato_saude(diretorio, tentativa.publication, falha, verificar_acl=verificar_acl)
 
 
 def _vincular(contexto, operacao_id, artefato):
@@ -138,9 +248,12 @@ def _fixar_leitura(caminho):
     return win.fixar_leitura(caminho)
 
 
-def _executar_isolado(contexto, imagem, vinculo, identidade):
+def _exigir_homologacao():
     if not DIAGNOSTICO_HOMOLOGADO:
         raise DiagnosticoPublicadoError("Diagnóstico indisponível até homologação de integridade e isolamento.")
+
+
+def _validar_host_supervisor(contexto):
     from services import diagnostico_win32 as win
 
     supervisor = win.current()
@@ -151,21 +264,23 @@ def _executar_isolado(contexto, imagem, vinculo, identidade):
         or Path(sys._MEIPASS) != host_esperado.parent / "_internal"
     ):
         raise DiagnosticoPublicadoError("O supervisor não é o host administrativo elevado onedir desta instalação.")
+    return win, supervisor
+
+
+def _executar_isolado(contexto, imagem, vinculo, identidade, win, supervisor, nonce):
+    _exigir_homologacao()
     nome_perfil = f"SistemaPDV.Diagnostico.{contexto.instalacao_id}"
     with win.perfil(nome_perfil) as (sid, sid_texto):
         if win.loopback_isento(sid):
             raise DiagnosticoPublicadoError("O AppContainer possui isenção de loopback.")
-        resposta, filho, codigo = _supervisionar(
-            win, imagem, vinculo, identidade, supervisor, sid, sid_texto,
-            validar_acessos=lambda processo: _validar_acessos_appcontainer(win, processo, contexto, imagem.parent),
-        )
-        if win.loopback_isento(sid):
-            raise DiagnosticoPublicadoError("O AppContainer adquiriu isenção de loopback.")
-    return ResultadoDiagnosticoPublicado(
-        vinculo, identidade, CONTRATO_DIAGNOSTICO, filho, tuple(resposta["verificacoes"]), codigo,
-        resposta["versao_sqlite"], resposta["plataforma_qt"],
-        ("Qt offscreen", "SQLite em memória no filho", "resultado técnico sem autorização administrativa"),
-    )
+        try:
+            return _supervisionar(
+                win, imagem, vinculo, identidade, supervisor, sid, sid_texto, nonce=nonce,
+                validar_acessos=lambda processo: _validar_acessos_appcontainer(win, processo, contexto, imagem.parent),
+            )
+        finally:
+            if win.loopback_isento(sid):
+                raise DiagnosticoPublicadoError("O AppContainer adquiriu isenção de loopback.")
 
 
 def _ambiente(win, handles, local_app_data):
@@ -193,7 +308,8 @@ def _exigir_acesso_diagnostico(mascara, *, exigir_rx):
         raise DiagnosticoPublicadoError("A DACL efetiva não comprova RX para o AppContainer.")
 
 
-def _supervisionar(win, imagem, vinculo, identidade, supervisor, sid, sid_texto, *, timeout=12, validar_acessos=None):
+def _supervisionar(win, imagem, vinculo, identidade, supervisor, sid, sid_texto, *, nonce, timeout=12, validar_acessos=None):
+    saude.compromisso_nonce_saude(nonce)
     local_app_data = obter_local_app_data_confiavel()
     with ExitStack() as stack:
         objeto_job = stack.enter_context(win.job())
@@ -206,37 +322,48 @@ def _supervisionar(win, imagem, vinculo, identidade, supervisor, sid, sid_texto,
                 herdados.enter_context(win.duplicar_para_filho(escrita, win.ESCREVER_PIPE)),
                 herdados.enter_context(win.duplicar_para_filho(supervisor, win.QUERY_PROCESS)),
             )
+            iniciado_em = _agora_utc()
             info = win.criar_suspenso(
                 imagem, [ARGUMENTO_DIAGNOSTICO], _ambiente(win, handles, local_app_data),
                 sid, handles, objeto_job,
             )
-        processo = stack.enter_context(win.handle(info.processo))
-        thread = stack.enter_context(win.handle(info.thread))
+            processo = stack.enter_context(win.handle(info.processo))
+            thread = stack.enter_context(win.handle(info.thread))
+            stack.callback(_confirmar_encerramento, win, objeto_job, processo)
+        win.comprovar_associacao(objeto_job, processo, info.pid)
+        win.comprovar_token(win.token(processo), sid_texto)
+        if validar_acessos is not None:
+            validar_acessos(processo)
+        carregada = win.imagem_processo(processo)
+        if carregada != imagem:
+            raise DiagnosticoPublicadoError("A imagem carregada diverge da seleção protegida.")
+        imagem_observada = _identificar_imagem(carregada, vinculo.sha256_imagem)
+        if imagem_observada != identidade:
+            raise DiagnosticoPublicadoError("A imagem carregada diverge da seleção protegida.")
+        filho = IdentidadeProcessoDiagnostico(info.pid, win.nascimento(processo))
+        pai = IdentidadeProcessoDiagnostico(os.getpid(), win.nascimento(supervisor))
+        pedido = criar_pedido(vinculo, filho, pai, nonce.hex(), sid_texto)
+        win.enviar_quadro(servidor, enquadrar(pedido))
+        prazo = time.monotonic() + timeout
+        win.retomar(thread)
+        espera = win.wait(processo, max(0, int((prazo - time.monotonic()) * 1000)))
+        if espera == win.TIMEOUT:
+            raise _FalhaExecucaoComprovada("TIMEOUT", "O filho excedeu o prazo do diagnóstico.")
+        if espera != 0 or win.membros(objeto_job):
+            raise DiagnosticoPublicadoError("A saída do filho e o esvaziamento do Job não foram comprovados.")
+        codigo = win.codigo_saida(processo)
+        if codigo != 0:
+            raise _FalhaExecucaoComprovada("RESPONSE_REJECTED", f"O executável encerrou com código {codigo}.")
         try:
-            win.comprovar_associacao(objeto_job, processo, info.pid)
-            win.comprovar_token(win.token(processo), sid_texto)
-            if validar_acessos is not None:
-                validar_acessos(processo)
-            carregada = win.imagem_processo(processo)
-            if carregada != imagem or _identificar_imagem(carregada, vinculo.sha256_imagem) != identidade:
-                raise DiagnosticoPublicadoError("A imagem carregada diverge da seleção protegida.")
-            filho = IdentidadeProcessoDiagnostico(info.pid, win.nascimento(processo))
-            pai = IdentidadeProcessoDiagnostico(os.getpid(), win.nascimento(supervisor))
-            pedido = criar_pedido(vinculo, filho, pai, secrets.token_hex(32), sid_texto)
-            win.enviar_quadro(servidor, enquadrar(pedido))
-            prazo = time.monotonic() + timeout
-            win.retomar(thread)
-            if win.wait(processo, max(0, int((prazo - time.monotonic()) * 1000))) != 0:
-                raise DiagnosticoPublicadoError("A saída do filho antes do prazo não foi comprovada.")
-            if win.membros(objeto_job):
-                raise DiagnosticoPublicadoError("O Job do diagnóstico ainda possui processos ativos.")
-            codigo = win.codigo_saida(processo)
-            if codigo != 0:
-                raise DiagnosticoPublicadoError(f"O executável encerrou com código {codigo}.")
             resposta = RespostaDiagnosticaUnica(pedido).validar(win.receber_quadro(leitura), codigo)
-            return resposta, filho, codigo
-        finally:
-            _confirmar_encerramento(win, objeto_job, processo)
+        except (OSError, ValueError) as erro:
+            raise _FalhaExecucaoComprovada("RESPONSE_REJECTED", "A resposta diagnóstica foi recusada.") from erro
+    return ResultadoDiagnosticoPublicado(
+        vinculo, imagem_observada, resposta["pedido"]["contrato"],
+        saude.compromisso_nonce_saude(bytes.fromhex(resposta["pedido"]["nonce"])),
+        pai, filho, tuple(resposta["verificacoes"]), codigo, resposta["plataforma_qt"], True,
+        iniciado_em, _agora_utc(),
+    )
 
 
 def _confirmar_encerramento(win, objeto_job, processo):
