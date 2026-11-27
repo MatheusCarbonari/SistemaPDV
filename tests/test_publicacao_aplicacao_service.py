@@ -44,6 +44,9 @@ def operacao(tmp_path, monkeypatch):
     integridade = raiz / "maintenance" / "integrity"
     integridade.mkdir(parents=True)
     (integridade.parent / "Sistema-PDV-Maintenance.exe").write_bytes(b"host estavel")
+    (integridade.parent / "_internal").mkdir()
+    (integridade.parent / "_internal" / "runtime.dll").write_bytes(b"runtime administrativo estavel")
+    (integridade.parent / "maintenance-host-integrity.json").write_bytes(b"inventario estavel")
     inventario = criar_documento_integridade(
         payload, produto_id=contexto.produto_id, pacote_id="pacote-anterior",
         versao_aplicativo=VERSAO_APP, build_id="win-anterior",
@@ -118,6 +121,7 @@ def test_publica_e_preserva_versao_anterior_e_dados(operacao):
     caminhos = [
         contexto.caminhos.banco, contexto.caminhos.descritor_identidade,
         contexto.caminho_executavel, raiz / "maintenance/Sistema-PDV-Maintenance.exe",
+        raiz / "maintenance/_internal/runtime.dll", raiz / "maintenance/maintenance-host-integrity.json",
         raiz / anterior["integrity_path"],
         *tuple((raiz / anterior["payload_path"]).iterdir()),
         *tuple(contexto.caminhos.logs.iterdir()),

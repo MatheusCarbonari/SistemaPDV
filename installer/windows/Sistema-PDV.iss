@@ -23,6 +23,10 @@
   #define IntegritySha256 "0000000000000000000000000000000000000000000000000000000000000000"
 #endif
 
+#ifndef HostIntegritySha256
+  #error "HostIntegritySha256 must come from the verified host build"
+#endif
+
 #define ProductId "62d747d5-49e6-47f8-9371-a8377c5857e2"
 
 #if AmbienteCodigo == "1"
@@ -86,7 +90,9 @@ Source: "provision_installation.ps1"; Flags: dontcopy noencryption
 Source: "provision_installation.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "{#SourceDir}\Sistema-PDV-Launcher.exe"; DestDir: "{app}"; DestName: "Sistema-PDV.exe"; Flags: ignoreversion
 Source: "{#SourceDir}\Sistema-PDV\*"; DestDir: "{app}\versions\{#VersionId}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#SourceDir}\Sistema-PDV-Maintenance.exe"; DestDir: "{app}\maintenance"; Flags: ignoreversion
+Source: "{#SourceDir}\Sistema-PDV-Maintenance\Sistema-PDV-Maintenance.exe"; DestDir: "{app}\maintenance"; Flags: ignoreversion
+Source: "{#SourceDir}\Sistema-PDV-Maintenance\_internal\*"; DestDir: "{app}\maintenance\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\maintenance-host-integrity.json"; DestDir: "{app}\maintenance"; Flags: ignoreversion
 Source: "{#SourceDir}\payload-integrity.json"; DestDir: "{app}\maintenance\integrity"; DestName: "{#VersionId}.json"; Flags: ignoreversion
 
 [UninstallDelete]
@@ -103,6 +109,7 @@ Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationI
 Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "InstallationId"; ValueData: "{code:GetInstallationId}"
 Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "InstallRoot"; ValueData: "{app}"
 Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "ExecutablePath"; ValueData: "{app}\Sistema-PDV.exe"
+Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "HostIntegritySha256"; ValueData: "{#HostIntegritySha256}"
 
 [Icons]
 Name: "{commonprograms}\{#AppDisplayName}"; Filename: "{app}\Sistema-PDV.exe"; WorkingDir: "{app}"
@@ -184,7 +191,8 @@ begin
     ' -ApplicationVersion ' + QuoteArgument('{#AppVersion}') +
     ' -BuildId ' + QuoteArgument('{#BuildId}') +
     ' -PackageId ' + QuoteArgument('{#PackageId}') +
-    ' -IntegritySha256 ' + QuoteArgument('{#IntegritySha256}');
+    ' -IntegritySha256 ' + QuoteArgument('{#IntegritySha256}') +
+    ' -HostIntegritySha256 ' + QuoteArgument('{#HostIntegritySha256}');
 end;
 
 function RunHelper(

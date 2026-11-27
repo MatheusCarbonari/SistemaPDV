@@ -1,11 +1,10 @@
 from database.conexao import CAMINHO_BANCO
+from database.contrato_estrutura import VERSAO_ESQUEMA
 from models.categoria import (
     NOME_CATEGORIA_LEGADA,
     normalizar_identidade_categoria,
 )
 
-
-VERSAO_ESQUEMA = 10
 
 TABELAS_ESSENCIAIS = frozenset(
     {

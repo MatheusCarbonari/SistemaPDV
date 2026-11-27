@@ -15,6 +15,7 @@ from services.instancia_unica_service import (
     exibir_aviso_segunda_instancia,
     exibir_erro_inicializacao_segura,
 )
+from services.protocolo_diagnostico_service import ARGUMENTO_DIAGNOSTICO
 
 
 ARGUMENTO_SMOKE_TEST_T59 = "--t59-smoke-test"
@@ -24,6 +25,10 @@ ARGUMENTO_CONFIRMACAO_AMBIENTE_T60 = "--confirmar-ambiente"
 
 def main() -> int:
     """Inicia a aplicação desktop do Sistema-PDV."""
+    if ARGUMENTO_DIAGNOSTICO in sys.argv[1:] or any(k.startswith("PDV_DIAG_") for k in os.environ):
+        from services.entrada_diagnostico_service import executar_entrada_diagnostica
+
+        return executar_entrada_diagnostica(sys.argv[1:], os.environ)
     if ARGUMENTO_SMOKE_TEST_T59 in sys.argv[1:]:
         return _executar_smoke_test_empacotamento()
     if ARGUMENTO_MIGRACAO_DADOS_T60 in sys.argv[1:]:

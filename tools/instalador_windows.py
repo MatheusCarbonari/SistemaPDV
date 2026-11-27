@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 
 from services.contexto_instalacao_service import PRODUTO_ID
+from services.integridade_host_service import NOME_INVENTARIO_HOST, inventariar_host, validar_integridade_host
 from services.layout_publicavel_service import (
     IntegridadePayloadError,
     NOME_INTEGRIDADE_PAYLOAD,
@@ -26,6 +27,7 @@ def validar_fonte_instalador(
     distribuicao: Path,
     script_inno: Path,
     helper: Path,
+    host_pin_confiavel: str,
 ) -> None:
     distribuicao = distribuicao.resolve(strict=True)
     validar_arvore_sem_dados(distribuicao)
@@ -37,13 +39,21 @@ def validar_fonte_instalador(
         )
     exigidos_layout = (
         distribuicao / "Sistema-PDV-Launcher.exe",
-        distribuicao / "Sistema-PDV-Maintenance.exe",
+        distribuicao / "Sistema-PDV-Maintenance" / "Sistema-PDV-Maintenance.exe",
         distribuicao / NOME_INTEGRIDADE_PAYLOAD,
+        distribuicao / NOME_INVENTARIO_HOST,
     )
     if any(not item.is_file() for item in exigidos_layout):
         raise EmpacotamentoInvalidoError(
             "A distribuição não contém launcher, host e integridade do layout."
         )
+    try:
+        inventario_host = distribuicao / NOME_INVENTARIO_HOST
+        validar_integridade_host(
+            distribuicao / "Sistema-PDV-Maintenance", inventario_host, host_pin_confiavel,
+        )
+    except (OSError, IntegridadePayloadError) as erro:
+        raise EmpacotamentoInvalidoError("O inventário do host administrativo é inválido.") from erro
     try:
         validar_integridade_payload(
             payload,
@@ -77,9 +87,11 @@ def validar_fonte_instalador(
         "versions\\{#VersionId}",
         "Sistema-PDV-Launcher.exe",
         "Sistema-PDV-Maintenance.exe",
+        "HostIntegritySha256",
+        NOME_INVENTARIO_HOST,
     )
     exigidos_helper = (
-        '"preflight", "begin", "finalize", "check-running"',
+        '"preflight", "begin", "finalize", "check-running", "check-host", "provision-diagnostic"',
         "RegistryView]::Registry64",
         'New-MaintenanceDocument $newId "INSTALLING"',
         'New-MaintenanceDocument $InstallationId "IDLE"',
@@ -89,6 +101,7 @@ def validar_fonte_instalador(
         "Uma identidade não autorizada recebeu escrita",
         "Operadores receberam controle administrativo",
         "Assert-PayloadIntegrity",
+        "Assert-TrustedHost $InstallationId $HostIntegritySha256",
     )
     ausentes = [item for item in exigidos_inno if item not in texto_inno]
     ausentes += [item for item in exigidos_helper if item not in texto_helper]
@@ -174,6 +187,15 @@ def gerar_integridade_payload(
     return destino
 
 
+def gerar_integridade_host(distribuicao: Path) -> Path:
+    raiz = distribuicao.resolve(strict=True)
+    dados = serializar_json_canonico(inventariar_host(raiz / "Sistema-PDV-Maintenance")) + b"\n"
+    destino = raiz / NOME_INVENTARIO_HOST
+    with destino.open("xb") as arquivo:
+        arquivo.write(dados)
+    return destino
+
+
 def _criar_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     comandos = parser.add_subparsers(dest="comando", required=True)
@@ -181,10 +203,13 @@ def _criar_parser() -> argparse.ArgumentParser:
     fonte.add_argument("--distribuicao", type=Path, required=True)
     fonte.add_argument("--script", type=Path, required=True)
     fonte.add_argument("--helper", type=Path, required=True)
+    fonte.add_argument("--host-pin", required=True)
     integridade = comandos.add_parser("gerar-integridade")
     integridade.add_argument("--distribuicao", type=Path, required=True)
     integridade.add_argument("--versao", required=True)
     integridade.add_argument("--build-id", required=True)
+    host = comandos.add_parser("gerar-integridade-host")
+    host.add_argument("--distribuicao", type=Path, required=True)
     saida = comandos.add_parser("validar-saida")
     saida.add_argument("--diretorio", type=Path, required=True)
     saida.add_argument("--versao", required=True)
@@ -198,6 +223,7 @@ def main() -> int:
             argumentos.distribuicao,
             argumentos.script,
             argumentos.helper,
+            argumentos.host_pin,
         )
     elif argumentos.comando == "gerar-integridade":
         gerar_integridade_payload(
@@ -205,6 +231,8 @@ def main() -> int:
             versao_aplicativo=argumentos.versao,
             build_id=argumentos.build_id,
         )
+    elif argumentos.comando == "gerar-integridade-host":
+        gerar_integridade_host(argumentos.distribuicao)
     else:
         validar_saida_instalador(argumentos.diretorio, argumentos.versao)
     return 0

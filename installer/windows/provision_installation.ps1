@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("preflight", "begin", "finalize", "check-running")]
+    [ValidateSet("preflight", "begin", "finalize", "check-running", "check-host", "provision-diagnostic")]
     [string]$Mode,
     [Parameter(Mandatory = $true)]
     [ValidateSet("PRODUCAO", "HOMOLOGACAO")]
@@ -26,6 +26,7 @@ param(
     [string]$PackageId,
     [Parameter(Mandatory = $true)]
     [string]$IntegritySha256,
+    [string]$HostIntegritySha256,
     [string]$InstallationId,
     [string]$InstallationIdFile,
     [switch]$MutexOwnedByInstaller
@@ -461,6 +462,48 @@ namespace SistemaPdv.Provisioning
         private static extern bool GetFileInformationByHandle(SafeFileHandle handle,
             out FileInformation information);
 
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int CreateAppContainerProfile(string name, string display, string description,
+            IntPtr capabilities, uint count, out IntPtr sid);
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int DeleteAppContainerProfile(string name);
+
+        [DllImport("advapi32.dll", ExactSpelling = true)]
+        private static extern IntPtr FreeSid(IntPtr sid);
+
+        public static string ProbeDiagnosticSid(string installation)
+        {
+            string normalized = Guid.ParseExact(installation, "D").ToString("D");
+            if (normalized != installation) throw new IOException("Identidade da instalacao invalida.");
+            string name = "SistemaPDV.Diagnostico." + installation;
+            IntPtr derived;
+            int result = DeriveAppContainerSidFromAppContainerName(name, out derived);
+            if (result != 0) throw new COMException("SID do AppContainer nao derivado.", result);
+            string expected;
+            try { expected = new System.Security.Principal.SecurityIdentifier(derived).Value; }
+            finally { FreeSid(derived); }
+
+            IntPtr instance;
+            result = CreateAppContainerProfile(name, name, "Sondagem de provisionamento T60", IntPtr.Zero, 0, out instance);
+            if (result != 0) throw new COMException("Perfil preexistente ou criacao do AppContainer recusada.", result);
+            try
+            {
+                if (new System.Security.Principal.SecurityIdentifier(instance).Value != expected)
+                    throw new IOException("SID criado diverge do SID derivado.");
+            }
+            finally
+            {
+                FreeSid(instance);
+                result = DeleteAppContainerProfile(name);
+                if (result != 0) throw new COMException("Remocao do perfil de sondagem falhou.", result);
+            }
+            return expected;
+        }
+
         public static FileStream OpenSingleLinkFile(string path)
         {
             SafeFileHandle handle = CreateFileW(path, GenericRead, FileShare.Read,
@@ -503,29 +546,7 @@ function Assert-PayloadIntegrity {
     $null = Assert-RegularEntry $maintenance $true
     $null = Assert-RegularEntry $integrityDirectory $true
     $null = Assert-RegularEntry $integrityPath $false
-    Initialize-PayloadFileReader
-    $inventoryStream = [SistemaPdv.Provisioning.PayloadFileReader]::OpenSingleLinkFile(
-        $integrityPath
-    )
-    try {
-        $observedIntegrity = (
-            Get-FileHash -InputStream $inventoryStream -Algorithm SHA256 -ErrorAction Stop
-        ).Hash.ToLowerInvariant()
-        if ($observedIntegrity -cne $IntegritySha256) {
-            throw "A referência protegida de integridade diverge."
-        }
-        $inventoryStream.Position = 0
-        $reader = [IO.StreamReader]::new($inventoryStream)
-        try {
-            $document = ConvertFrom-Json -InputObject ($reader.ReadToEnd()) -ErrorAction Stop
-        }
-        finally {
-            $reader.Dispose()
-        }
-    }
-    finally {
-        $inventoryStream.Dispose()
-    }
+    $document = Read-AuthenticatedInventory $integrityPath $IntegritySha256
     $properties = @($document.PSObject.Properties.Name | Sort-Object)
     $expectedProperties = @(
         "application_version", "build_id", "contract_version", "files", "package_id",
@@ -543,14 +564,51 @@ function Assert-PayloadIntegrity {
     ) {
         throw "O contrato de integridade do payload é divergente."
     }
+    Assert-InventoryTree $payload $document.files "Sistema-PDV.exe"
+}
+
+function Read-AuthenticatedInventory([string]$path, [string]$pin) {
+    if ($pin -cnotmatch '\A[0-9a-f]{64}\z' -or $pin -eq ('0' * 64)) {
+        throw "A referência autenticada de integridade está ausente ou é inválida."
+    }
+    Initialize-PayloadFileReader
+    $inventoryStream = [SistemaPdv.Provisioning.PayloadFileReader]::OpenSingleLinkFile(
+        $path
+    )
+    try {
+        if ($inventoryStream.Length -gt 8MB) { throw "O inventário excede o limite." }
+        $observedIntegrity = (
+            Get-FileHash -InputStream $inventoryStream -Algorithm SHA256 -ErrorAction Stop
+        ).Hash.ToLowerInvariant()
+        if ($observedIntegrity -cne $pin) {
+            throw "A referência protegida de integridade diverge do pin autenticado."
+        }
+        $inventoryStream.Position = 0
+        $reader = [IO.StreamReader]::new($inventoryStream)
+        try {
+            $document = ConvertFrom-Json -InputObject ($reader.ReadToEnd()) -ErrorAction Stop
+        }
+        finally {
+            $reader.Dispose()
+        }
+    }
+    finally {
+        $inventoryStream.Dispose()
+    }
+    return $document
+}
+
+function Assert-InventoryTree([string]$root, $files, [string]$executavel, [string[]]$sideEntries = @()) {
     $declared = @{}
     $expectedDirectories = @{}
-    foreach ($file in $document.files) {
+    foreach ($file in $files) {
         $fileProperties = @($file.PSObject.Properties.Name | Sort-Object)
         if (
+            $declared.Count -ge 20000 -or
+            ($file.size -isnot [int] -and $file.size -isnot [long]) -or $file.size -lt 0 -or
             (Compare-Object $fileProperties @("path", "sha256", "size")) -or
-            $file.path -notmatch '^[^:\\]+(?:/[^:\\]+)*$' -or
-            $file.sha256 -notmatch '^[0-9a-f]{64}$' -or
+            $file.path -cnotmatch '^[^:\\]+(?:/[^:\\]+)*$' -or
+            $file.sha256 -cnotmatch '^[0-9a-f]{64}$' -or
             $declared.ContainsKey($file.path.ToLowerInvariant())
         ) {
             throw "O inventário do payload é estruturalmente inválido."
@@ -574,22 +632,27 @@ function Assert-PayloadIntegrity {
         $declared[$file.path.ToLowerInvariant()] = $file
     }
     $observed = @{}
-    $payloadPrefix = [IO.Path]::GetFullPath($payload).TrimEnd('\') + '\'
+    $rootPrefix = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
     $pending = [Collections.Generic.Stack[string]]::new()
-    $pending.Push($payload)
+    $pending.Push($root)
     while ($pending.Count -gt 0) {
         $directory = $pending.Pop()
         $null = Assert-RegularEntry $directory $true
         foreach ($entry in Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop) {
             $fullName = [IO.Path]::GetFullPath($entry.FullName)
             if (-not $fullName.StartsWith(
-                $payloadPrefix,
+                $rootPrefix,
                 [StringComparison]::OrdinalIgnoreCase
             )) {
                 throw "O payload contém caminho fora da versão instalada."
             }
             $entry = Assert-RegularEntry $fullName $entry.PSIsContainer
-            $relative = $fullName.Substring($payloadPrefix.Length).Replace('\', '/')
+            $relative = $fullName.Substring($rootPrefix.Length).Replace('\', '/')
+            if ($relative -cin $sideEntries) {
+                if ($relative -ceq 'integrity' -and -not $entry.PSIsContainer) { throw "Diretório de inventários inválido." }
+                if ($relative -cne 'integrity' -and $entry.PSIsContainer) { throw "Inventário do host inválido." }
+                continue
+            }
             if ($entry.PSIsContainer) {
                 if ($expectedDirectories[$relative] -cne $relative) {
                     throw "O payload contém diretório inesperado ou incompatível."
@@ -625,8 +688,249 @@ function Assert-PayloadIntegrity {
     if ($declared.Count -ne $observed.Count -or $expectedDirectories.Count -ne 0) {
         throw "O payload contém arquivos ausentes ou inesperados."
     }
-    if (-not $observed.ContainsKey("sistema-pdv.exe")) {
+    if (-not $observed.ContainsKey($executavel.ToLowerInvariant())) {
         throw "O executável do payload versionado está ausente."
+    }
+}
+
+function Assert-CanonicalDacl($acl) {
+    $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $raw.DiscretionaryAcl -or -not $acl.AreAccessRulesCanonical) {
+        throw "A DACL efetiva está ausente ou não é canônica."
+    }
+}
+
+function Assert-ProtectedAcl($acl, [string]$rightsProperty, [int]$writeMask) {
+    $administrators = "S-1-5-32-544"
+    $system = "S-1-5-18"
+    $sidType = [Security.Principal.SecurityIdentifier]
+    Assert-CanonicalDacl $acl
+    if ($acl.GetOwner($sidType).Value -notin @($administrators, $system)) {
+        throw "O proprietário ou a DACL administrativa é incompatível."
+    }
+    foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+        if (
+            $rule.AccessControlType -eq "Allow" -and
+            ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0 -and
+            $rule.IdentityReference.Value -notin @($administrators, $system) -and
+            ([int]$rule.$rightsProperty -band $writeMask) -ne 0
+        ) {
+            throw "Uma identidade não administrativa pode alterar um artefato protegido."
+        }
+    }
+}
+
+function Assert-HostRegistryAcl($acl) {
+    Assert-ProtectedAcl $acl "RegistryRights" 0x500D0026
+}
+
+function Get-TrustedHostPin([string]$installation) {
+    Assert-RegistryIdentity $installation
+    $hklm = Open-LocalMachine64 $false
+    try {
+        foreach ($name in @("SOFTWARE\Sistema-PDV", $RegistryBase, "$RegistryBase\$installation")) {
+            $key = $hklm.OpenSubKey($name, $false)
+            if ($null -eq $key) { throw "A âncora HKLM do host está ausente." }
+            try {
+                Assert-HostRegistryAcl $key.GetAccessControl()
+                if ($name -ceq "$RegistryBase\$installation") {
+                    $pin = Get-RegistryText $key "HostIntegritySha256"
+                }
+            }
+            finally { $key.Dispose() }
+        }
+        return $pin
+    }
+    finally { $hklm.Dispose() }
+}
+
+function Assert-HostInventory([string]$maintenance, [string]$pin) {
+    $exe = "Sistema-PDV-Maintenance.exe"
+    $manifest = "maintenance-host-integrity.json"
+    $null = Assert-RegularEntry $maintenance $true
+    $null = Assert-RegularEntry (Join-Path $maintenance "_internal") $true
+    $document = Read-AuthenticatedInventory (Join-Path $maintenance $manifest) $pin
+    if (
+        (Compare-Object @($document.PSObject.Properties.Name | Sort-Object) @("contract_version", "files", "product_id")) -or
+        $document.contract_version -isnot [int] -or $document.contract_version -ne 1 -or
+        $document.product_id -cne $ProductId -or @($document.files).Count -lt 2
+    ) {
+        throw "O inventário autenticado do host possui contrato incompatível."
+    }
+    foreach ($file in $document.files) {
+        if ($file.path -cne $exe -and $file.path -cnotmatch '\A_internal/.+\z') {
+            throw "O inventário do host inclui entrada fora do runtime estável."
+        }
+    }
+    Assert-InventoryTree $maintenance $document.files $exe @($manifest, "integrity")
+}
+
+function Assert-TrustedHost([string]$installation, [string]$setupPin = "") {
+    $pin = Get-TrustedHostPin $installation
+    if ($setupPin -and $setupPin -cne $pin) { throw "O pin HKLM do host diverge do Setup." }
+    $maintenance = Join-Path $InstallRoot "maintenance"
+    Assert-HostInventory $maintenance $pin
+    foreach ($path in @($InstallRoot, $maintenance, (Join-Path $maintenance "maintenance-host-integrity.json"),
+        (Join-Path $maintenance "Sistema-PDV-Maintenance.exe"))) {
+        Assert-ProtectedAcl (Get-Acl -LiteralPath $path) "FileSystemRights" 0x500D0156
+    }
+    foreach ($entry in Get-VerifiedTree (Join-Path $maintenance "_internal")) {
+        Assert-ProtectedAcl (Get-Acl -LiteralPath $entry.FullName) "FileSystemRights" 0x500D0156
+    }
+}
+
+function Get-VerifiedTree([string]$root) {
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($root)
+    while ($pending.Count) {
+        $folder = Assert-RegularEntry $pending.Pop() $true
+        $folder
+        foreach ($entry in Get-ChildItem -LiteralPath $folder.FullName -Force -ErrorAction Stop) {
+            $entry = Assert-RegularEntry $entry.FullName $entry.PSIsContainer
+            if ($entry.PSIsContainer) { $pending.Push($entry.FullName) }
+            else { $entry }
+        }
+    }
+}
+
+function Assert-DiagnosticAcl($acl, [string]$sid, [bool]$requireRx) {
+    $packagePrincipals = @($sid, "S-1-15-2-1", "S-1-15-2-2")
+    $sidType = [Security.Principal.SecurityIdentifier]
+    Assert-CanonicalDacl $acl
+    if ($acl.GetOwner($sidType).Value -in $packagePrincipals) {
+        throw "A ACL efetiva não é adequada ao AppContainer."
+    }
+    $rx = 0x200A9
+    $foundRx = $false
+    foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+        $principal = $rule.IdentityReference.Value
+        if ($principal -notin $packagePrincipals) { continue }
+        $rights = [int]$rule.FileSystemRights
+        $inheritOnly = ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0
+        if ($rule.AccessControlType -eq "Allow" -and ($rights -band 0x500D0156) -ne 0) {
+            throw "O AppContainer ou um grupo de pacotes recebeu escrita indevida."
+        }
+        if ($requireRx -and -not $inheritOnly -and $rule.AccessControlType -eq "Deny" -and ($rights -band $rx) -ne 0) {
+            throw "A DACL efetiva nega RX ao AppContainer."
+        }
+        if (-not $inheritOnly -and $principal -eq $sid -and $rule.AccessControlType -eq "Allow" -and ($rights -band $rx) -eq $rx) {
+            $foundRx = $true
+        }
+    }
+    if ($requireRx -and -not $foundRx) { throw "RX do SID específico do AppContainer não comprovado." }
+}
+
+function Set-DiagnosticPayloadRx([string]$payload, [string]$sid, [string]$protectedRoot) {
+    # Examina ACEs explícitas e herdadas antes de qualquer escrita de ACL.
+    foreach ($entry in Get-VerifiedTree $protectedRoot) {
+        Assert-DiagnosticAcl (Get-Acl -LiteralPath $entry.FullName) $sid $false
+    }
+    $entries = @(Get-VerifiedTree $payload)
+    foreach ($entry in $entries) {
+        $acl = Get-Acl -LiteralPath $entry.FullName
+        Assert-ProtectedAcl $acl "FileSystemRights" 0x500D0156
+        Assert-DiagnosticAcl $acl $sid $false
+        if ($entry.FullName -ne $payload -and $acl.AreAccessRulesProtected) {
+            throw "Um descendente do payload bloqueia a herança de RX."
+        }
+    }
+    $acl = Get-Acl -LiteralPath $payload
+    $principal = [Security.Principal.SecurityIdentifier]::new($sid)
+    $acl.AddAccessRule((New-AccessRule $principal "ReadAndExecute"))
+    Set-Acl -LiteralPath $payload -AclObject $acl
+    foreach ($entry in Get-VerifiedTree $payload) {
+        Assert-DiagnosticAcl (Get-Acl -LiteralPath $entry.FullName) $sid $true
+    }
+}
+
+function Get-DiagnosticPayload {
+    if ($Environment -cne "HOMOLOGACAO") { throw "O provisionamento diagnóstico exige homologação." }
+    $administrative = Join-Path $ProgramDataRoot "administrative"
+    $maintenance = Join-Path $ProgramDataRoot "maintenance"
+    $descriptorPath = Join-Path $administrative "installation.json"
+    $statePath = Join-Path $maintenance "state.json"
+    $selectorPath = Join-Path $InstallRoot "active-version.json"
+    foreach ($path in @($ProgramDataRoot, $administrative, $maintenance, (Join-Path $InstallRoot "versions"),
+        (Join-Path $InstallRoot "maintenance\integrity"))) {
+        $null = Assert-RegularEntry $path $true
+        Assert-ProtectedAcl (Get-Acl -LiteralPath $path) "FileSystemRights" 0x500D0156
+    }
+    Initialize-PayloadFileReader
+    $documents = foreach ($path in @($descriptorPath, $statePath, $selectorPath)) {
+        Assert-ProtectedAcl (Get-Acl -LiteralPath $path) "FileSystemRights" 0x500D0156
+        $stream = [SistemaPdv.Provisioning.PayloadFileReader]::OpenSingleLinkFile($path)
+        try {
+            if ($stream.Length -gt 32KB) { throw "Documento administrativo ultrapassa o limite." }
+            $reader = [IO.StreamReader]::new($stream)
+            try { ConvertFrom-Json -InputObject ($reader.ReadToEnd()) }
+            finally { $reader.Dispose() }
+        }
+        finally { $stream.Dispose() }
+    }
+    $descriptor, $state, $selector = $documents
+    foreach ($document in $documents) {
+        if ($document.contract_version -ne 1 -or $document.product_id -cne $ProductId -or
+            $document.environment_id -cne $EnvironmentId -or $document.installation_id -cne $InstallationId) {
+            throw "Identidade protegida do diagnóstico divergente."
+        }
+    }
+    if ($descriptor.install_root -ne $InstallRoot -or $descriptor.executable_path -ne $ExecutablePath -or
+        $descriptor.environment -cne $Environment -or $selector.environment -cne $Environment -or
+        $state.status -cne "APPLICATION_PUBLISHED" -or $state.coordinator_state -cne "APPLICATION_PUBLISHED" -or
+        $selector.version_id -cne $VersionId -or $selector.payload_path -cne "versions/$VersionId" -or
+        $selector.executable_path -cne "versions/$VersionId/Sistema-PDV.exe" -or
+        $selector.integrity_path -cne "maintenance/integrity/$VersionId.json" -or
+        $selector.integrity_sha256 -cne $IntegritySha256) {
+        throw "A seleção protegida e a manutenção não autorizam provisionamento."
+    }
+    Assert-PayloadIntegrity
+    return (Join-Path (Join-Path $InstallRoot "versions") $VersionId)
+}
+
+function Invoke-DiagnosticAdministration {
+    $current = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $current.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+        [guid]::ParseExact($InstallationId, "D").ToString("D") -cne $InstallationId) {
+        throw "O procedimento exige elevação e identidade canônica."
+    }
+    $environmentDir = if ($Environment -ceq "HOMOLOGACAO") { "Homologacao" } else { "Producao" }
+    $knownAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+    if ($ProgramDataRoot -ne (Join-Path $knownAppData "Sistema-PDV\$environmentDir") -or
+        $ExecutablePath -ne (Join-Path $InstallRoot "Sistema-PDV.exe")) {
+        throw "O procedimento não reconhece os caminhos administrativos."
+    }
+    foreach ($root in @($InstallRoot, $ProgramDataRoot)) {
+        for ($path = [IO.Path]::GetFullPath($root); $path; $path = [IO.Path]::GetDirectoryName($path)) {
+            $null = Assert-RegularEntry $path $true
+        }
+    }
+    $security = [Security.AccessControl.MutexSecurity]::new()
+    $administrators = [Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
+    $security.SetOwner($administrators)
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($principal in @($administrators, [Security.Principal.SecurityIdentifier]::new("S-1-5-18"))) {
+        $security.AddAccessRule([Security.AccessControl.MutexAccessRule]::new($principal, "FullControl", "Allow"))
+    }
+    $created = $false
+    $mutex = [Threading.Mutex]::new($false, "Global\Sistema-PDV-$ProductId-$EnvironmentId", [ref]$created, $security)
+    $owned = $false
+    try {
+        Assert-ProtectedAcl $mutex.GetAccessControl() "MutexRights" 0xD0000
+        try { $owned = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $owned = $true; throw }
+        if (-not $owned) { throw "O ambiente está ocupado." }
+        Assert-NoProcessRunning
+        Assert-TrustedHost $InstallationId
+        if ($Mode -ceq "provision-diagnostic") {
+            $payload = Get-DiagnosticPayload
+            $sid = [SistemaPdv.Provisioning.PayloadFileReader]::ProbeDiagnosticSid($InstallationId)
+            Set-DiagnosticPayloadRx $payload $sid $ProgramDataRoot
+            Assert-PayloadIntegrity
+        }
+    }
+    finally {
+        if ($owned) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
     }
 }
 
@@ -737,11 +1041,16 @@ function Complete-Provisioning {
     Set-DirectoryContract (
         Join-Path $InstallRoot "maintenance"
     ) $operatorsSid "ReadAndExecute"
+    $hostRuntime = Join-Path $InstallRoot "maintenance\_internal"
+    $null = Assert-RegularEntry $hostRuntime $true
+    Set-DirectoryContract $hostRuntime $operatorsSid "ReadAndExecute"
     Set-DirectoryContract (
         Join-Path $InstallRoot "maintenance\integrity"
     ) $operatorsSid "ReadAndExecute"
     Assert-PayloadIntegrity
     Assert-RegistryIdentity $InstallationId
+    if (-not $HostIntegritySha256) { throw "O pin de integridade do Setup está ausente." }
+    Assert-TrustedHost $InstallationId $HostIntegritySha256
     Assert-DirectoryContract $InstallRoot $operatorsSid "ReadAndExecute" $false
     Assert-DirectoryContract (
         Join-Path $InstallRoot "versions"
@@ -752,6 +1061,7 @@ function Complete-Provisioning {
     Assert-DirectoryContract (
         Join-Path $InstallRoot "maintenance"
     ) $operatorsSid "ReadAndExecute" $false
+    Assert-DirectoryContract $hostRuntime $operatorsSid "ReadAndExecute" $false
     Assert-DirectoryContract (
         Join-Path $InstallRoot "maintenance\integrity"
     ) $operatorsSid "ReadAndExecute" $false
@@ -834,4 +1144,6 @@ switch ($Mode) {
     "begin" { Start-Provisioning }
     "finalize" { Complete-Provisioning }
     "check-running" { Assert-NotRunning }
+    "check-host" { Invoke-DiagnosticAdministration }
+    "provision-diagnostic" { Invoke-DiagnosticAdministration }
 }

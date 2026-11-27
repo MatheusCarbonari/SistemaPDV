@@ -95,13 +95,20 @@ maintenance_pyz = PYZ(maintenance_analysis.pure)
 maintenance = EXE(
     maintenance_pyz,
     maintenance_analysis.scripts,
-    maintenance_analysis.binaries,
-    maintenance_analysis.datas,
     [],
+    exclude_binaries=True,
     name="Sistema-PDV-Maintenance",
-    console=False,
+    console=True,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
+)
+maintenance_distribution = COLLECT(
+    maintenance,
+    maintenance_analysis.binaries,
+    maintenance_analysis.datas,
+    strip=False,
+    upx=False,
+    name="Sistema-PDV-Maintenance",
 )

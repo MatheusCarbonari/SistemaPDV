@@ -188,6 +188,15 @@ $Utf8SemBom = New-Object System.Text.UTF8Encoding($false)
 if ($LASTEXITCODE -ne 0) {
     throw "O inventário protegido do payload não pôde ser gerado."
 }
+& $PythonExecutavel -m tools.instalador_windows gerar-integridade-host `
+    --distribuicao $DiretorioDistTemporario
+if ($LASTEXITCODE -ne 0) {
+    throw "O inventário do host estável não pôde ser gerado."
+}
+$HostIntegritySha256 = (Get-FileHash -LiteralPath (
+    Join-Path $DiretorioDistTemporario "maintenance-host-integrity.json"
+) -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Output "SHA-256 do inventário do host no build: $HostIntegritySha256"
 
 if ($ConfiguracaoManifesto) {
     $ConfiguracaoManifesto = (Resolve-Path `

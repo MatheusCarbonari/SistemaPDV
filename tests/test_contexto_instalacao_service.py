@@ -104,6 +104,20 @@ def _gravar_estado_livre(contexto) -> None:
     )
 
 
+def test_host_estavel_resolve_identidade_sem_seletor_operacional(tmp_path):
+    registro, launcher, program_data = _criar_instalacao(tmp_path, AmbienteInstalacao.HOMOLOGACAO)
+    host = Path(registro.raiz_instalacao) / "maintenance" / "Sistema-PDV-Maintenance.exe"
+    host.parent.mkdir()
+    host.write_bytes(b"host de teste")
+    contexto = _resolver_comercial(registro, host, program_data)
+    assert contexto.caminho_executavel == host
+    assert contexto.caminho_inicializacao == launcher
+    assert contexto.instalacao_id == registro.instalacao_id
+    assert not (host.parent.parent / "active-version.json").exists()
+    with pytest.raises(EstadoManutencaoInvalidoError):
+        verificar_estado_manutencao(contexto)
+
+
 def test_desenvolvimento_preserva_caminhos_do_repositorio(tmp_path) -> None:
     raiz = tmp_path / "repositorio"
     contexto = resolver_contexto_instalacao(

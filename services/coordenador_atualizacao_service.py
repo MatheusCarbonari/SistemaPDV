@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -53,6 +54,7 @@ from services.manifesto_pacote_service import (
 )
 from services.version_service import obter_identificacao_aplicativo
 from services.layout_publicavel_service import (
+    NOME_EXECUTAVEL_PAYLOAD,
     NOME_SELETOR_VERSAO,
     SelecaoPayload,
     validar_documento_seletor,
@@ -295,6 +297,16 @@ class PublicacaoCoordenadaError(CoordenadorAtualizacaoError):
 
 
 @dataclass(frozen=True, slots=True)
+class ArtefatoPublicacaoValidado:
+    selecao: SelecaoPayload
+    versao: str
+    versao_schema: int
+    sha256_imagem: str
+    sha256_seletor: str
+    sha256_evidencia: str
+
+
+@dataclass(frozen=True, slots=True)
 class ResultadoPublicacaoAplicacao:
     """Retrato da inspeção sob mutex.
 
@@ -308,6 +320,7 @@ class ResultadoPublicacaoAplicacao:
     seletor_observado: str
     evidencia: Path | None
     _diario_e_manutencao_confirmados: bool = False
+    artefato: ArtefatoPublicacaoValidado | None = None
 
     @property
     def continuidade_autorizada(self) -> bool:
@@ -1295,6 +1308,19 @@ def inspecionar_publicacao_aplicacao(
     verificar_acl_administrativa: Callable[[Path, str], dict] | None = None,
 ) -> ResultadoPublicacaoAplicacao:
     """Lê a cadeia e a seleção observada sem concluir nem repetir a operação."""
+    with _exclusividade_inspecao_publicacao(
+        contexto, operacao_id, verificar_administrador, verificar_aplicativo_encerrado,
+        backend_mutex, verificar_acl_administrativa,
+    ) as verificar_acl:
+        diretorio, estado = _contexto_publicacao(contexto, operacao_id, verificar_acl)
+        return _inspecionar_publicacao(contexto, diretorio, estado, verificar_acl)
+
+
+@contextmanager
+def _exclusividade_inspecao_publicacao(
+    contexto, operacao_id, verificar_administrador=None, verificar_aplicativo_encerrado=None,
+    backend_mutex=None, verificar_acl_administrativa=None,
+):
     _exigir_administrador(verificar_administrador or _processo_windows_elevado)
     _validar_uuid(operacao_id)
     verificar_acl = verificar_acl_administrativa or _verificar_acl_administrativa_windows
@@ -1304,8 +1330,7 @@ def inspecionar_publicacao_aplicacao(
         _exigir_aplicativo_encerrado(
             verificar_aplicativo_encerrado or _nenhum_sistema_pdv_em_execucao
         )
-        diretorio, estado = _contexto_publicacao(contexto, operacao_id, verificar_acl)
-        return _inspecionar_publicacao(contexto, diretorio, estado, verificar_acl)
+        yield verificar_acl
 
 
 def _contexto_publicacao(contexto, operacao_id, verificar_acl) -> tuple[Path, dict]:
@@ -1575,8 +1600,15 @@ def _inspecionar_publicacao(contexto, diretorio, estado, verificar_acl):
             contexto, estado_atual.value, operacao_id, estado_atual,
         ))
     )
+    artefato = None
+    if conclusao_confirmada:
+        imagem = next(item for item in inventario["files"] if item["path"] == NOME_EXECUTAVEL_PAYLOAD)
+        artefato = ArtefatoPublicacaoValidado(
+            candidato, pacote.versao_aplicativo_destino, pacote.versao_schema_destino,
+            imagem["sha256"], hash_seletor, sha256_documento(evidencia),
+        )
     return ResultadoPublicacaoAplicacao(
-        operacao_id, estado_atual, observado, evidencia_path, conclusao_confirmada,
+        operacao_id, estado_atual, observado, evidencia_path, conclusao_confirmada, artefato,
     )
 
 
@@ -2139,7 +2171,7 @@ def _validar_plano_migracao_assinado(
 
 
 def _validar_banco_pos_migracao(
-    caminho: Path, versao_destino: int, *, imutavel: bool = False
+    caminho: Path, versao_destino: int, *, imutavel: bool = False, inspecionar_estrutura=None,
 ) -> dict:
     conexao = None
     try:
@@ -2181,6 +2213,8 @@ def _validar_banco_pos_migracao(
                 "A versão final diverge do destino assinado."
             )
         validar_estrutura_versao(conexao, versao_destino, estrita=True)
+        if inspecionar_estrutura is not None:
+            inspecionar_estrutura(conexao, versao)
     except MigracaoCoordenadaError:
         raise
     except (OSError, sqlite3.DatabaseError, MigracaoError) as erro:

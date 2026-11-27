@@ -18,12 +18,14 @@ from services.layout_publicavel_service import (
     serializar_json_canonico,
 )
 from services.contexto_instalacao_service import ContextoInstalacao
+from services.integridade_host_service import NOME_INVENTARIO_HOST
 from services.manifesto_pacote_service import ResultadoVerificacaoPacote
 
 
 _ARTEFATOS_T59 = {
     "build-report.json", "payload-integrity.json", "Sistema-PDV-Launcher.exe",
     "Sistema-PDV-Maintenance.exe",
+    NOME_INVENTARIO_HOST,
 }
 
 
@@ -34,6 +36,11 @@ def documentos_publicacao(
     arquivos = []
     for nome, tamanho, resumo in pacote.arquivos:
         caminho = PurePosixPath(nome)
+        if caminho.parts[0] == "Sistema-PDV-Maintenance" and (
+            caminho.parts == ("Sistema-PDV-Maintenance", "Sistema-PDV-Maintenance.exe")
+            or (len(caminho.parts) >= 3 and caminho.parts[1] == "_internal")
+        ):
+            continue  # Host estável do instalador. C.4 publica somente o payload.
         if caminho.parts[0] != "Sistema-PDV" or len(caminho.parts) < 2:
             if nome not in _ARTEFATOS_T59:
                 raise ValueError("O pacote possui conteúdo fora do layout T59 reconhecido.")

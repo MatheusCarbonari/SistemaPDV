@@ -245,7 +245,7 @@ def resolver_contexto_instalacao(
             )
         ),
     )
-    if not _caminhos_equivalentes(
+    if not _e_host_administrativo(executavel, contexto.raiz_instalacao) and not _caminhos_equivalentes(
         contexto.caminho_executavel,
         contexto.caminho_inicializacao or contexto.caminho_executavel,
     ):
@@ -566,6 +566,8 @@ def _registro_corresponde_processo(
         return True
     try:
         raiz = Path(registro.raiz_instalacao).resolve(strict=False)
+        if _e_host_administrativo(executavel, raiz):
+            return True
         relativo = executavel.relative_to(raiz)
     except (OSError, RuntimeError, ValueError, TypeError):
         return False
@@ -575,6 +577,10 @@ def _registro_corresponde_processo(
         and relativo.parts[1] not in {"", ".", ".."}
         and relativo.parts[2].casefold() == "sistema-pdv.exe"
     )
+
+
+def _e_host_administrativo(executavel: Path, raiz: Path) -> bool:
+    return executavel == raiz / "maintenance" / "Sistema-PDV-Maintenance.exe"
 
 
 def _esta_sob_raiz(caminho: Path, raiz: Path) -> bool:

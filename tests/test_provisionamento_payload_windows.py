@@ -71,7 +71,7 @@ def _validar(layout):
         )
         if ($errors.Count) { throw $errors[0].Message }
         $functions = @('Assert-RegularEntry', 'Initialize-PayloadFileReader',
-            'Assert-PayloadIntegrity')
+            'Read-AuthenticatedInventory', 'Assert-InventoryTree', 'Assert-PayloadIntegrity')
         foreach ($name in $functions) {
             $definition = $ast.Find({
                 param($node)

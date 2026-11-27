@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param()
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('\A[0-9a-f]{64}\z')]
+    [string]$HostIntegritySha256Aprovado
+)
 
 $ErrorActionPreference = "Stop"
 if ($env:OS -ne "Windows_NT") {
@@ -57,7 +61,8 @@ try {
     & $PythonExecutavel -m tools.instalador_windows validar-fonte `
         --distribuicao $Distribuicao `
         --script $ScriptInno `
-        --helper $Helper
+        --helper $Helper `
+        --host-pin $HostIntegritySha256Aprovado
     if ($LASTEXITCODE -ne 0) {
         throw "A distribuição T59 ou o contrato do instalador é inválido."
     }
@@ -91,6 +96,7 @@ try {
             ("-DBuildId=" + $BuildId),
             ("-DPackageId=" + $PackageId),
             ("-DIntegritySha256=" + $IntegritySha256),
+            ("-DHostIntegritySha256=" + $HostIntegritySha256Aprovado),
             $ScriptInno
         )
         & $ISCC @Argumentos
