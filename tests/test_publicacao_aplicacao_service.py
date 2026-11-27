@@ -23,6 +23,7 @@ from tests.test_coordenador_atualizacao_service import (
     CHAVE_ID,
     VERSAO_APP,
     BackendMutexMemoria,
+    _acrescentar_evento,
     _acl_valida,
     _avancar_migracao,
     _estado_manutencao,
@@ -137,6 +138,7 @@ def test_publica_e_preserva_versao_anterior_e_dados(operacao):
     assert resultado.estado is EstadoAtualizacao.APPLICATION_PUBLISHED
     assert resultado.seletor_observado == "NEW"
     assert resultado.continuidade_autorizada
+    assert resultado.publicacao_historica == resultado.artefato
     assert _estado_manutencao(contexto)["status"] == "APPLICATION_PUBLISHED"
     seletor = json.loads(_seletor(operacao).read_bytes())
     assert seletor["version_id"] == criar_identificador_versao(VERSAO_APP, BUILD_ID)
@@ -172,6 +174,7 @@ def test_interrupcao_preserva_evidencias_e_impede_repeticao(operacao, etapa, obs
     assert (resultado.seletor_observado, resultado.evidencia is not None) == (observado, evidencia)
     assert resultado.estado is EstadoAtualizacao.RESTRICTED_MAINTENANCE
     assert not resultado.continuidade_autorizada
+    assert resultado.publicacao_historica is None
     if etapa == "EVIDENCE_PUBLISHED":
         assert resultado.evidencia == _artefatos(operacao) / "publication-evidence.json"
         assert resultado.evidencia.is_file()
@@ -196,6 +199,7 @@ def test_bloqueio_sem_transicao_impede_continuidade_apesar_do_evento(operacao):
     assert resultado.seletor_observado == "NEW"
     assert resultado.evidencia is not None
     assert not resultado.continuidade_autorizada
+    assert resultado.artefato is None and resultado.publicacao_historica is not None
 
 
 def test_evento_historico_preserva_diagnostico_apos_restricao(operacao, monkeypatch):
@@ -219,6 +223,48 @@ def test_evento_historico_preserva_diagnostico_apos_restricao(operacao, monkeypa
     assert resultado.seletor_observado == "NEW"
     assert resultado.evidencia is not None
     assert not resultado.continuidade_autorizada
+    assert resultado.artefato is None and resultado.publicacao_historica is not None
+
+
+def test_inspecao_historica_conserva_identidade_do_evento_original(operacao):
+    contexto, preparacao, _, _ = operacao
+    publicado = _avancar(operacao)
+    evento = coordenador._evento_publicacao(preparacao.diario.parent, EstadoAtualizacao.APPLICATION_PUBLISHED)
+    _reescrever_diario(
+        preparacao, contexto,
+        lambda eventos: _acrescentar_evento(eventos, "HEALTH_VALIDATED", "APPLICATION_PUBLISHED"),
+    )
+    estado = coordenador.inspecionar_diario_atualizacao(contexto, preparacao.operacao_id)
+    arquivos = (preparacao.diario, contexto.caminhos.estado_manutencao, publicado.evidencia)
+    antes = tuple(caminho.read_bytes() for caminho in arquivos)
+
+    resultado = _inspecionar(operacao)
+
+    assert resultado.estado is EstadoAtualizacao.HEALTH_VALIDATED
+    assert resultado.evidencia == publicado.evidencia
+    assert resultado.seletor_observado == "NEW"
+    assert resultado.artefato is None and not resultado.continuidade_autorizada
+    assert resultado.publicacao_historica == publicado.artefato
+    historico = resultado.publicacao_historica
+    assert historico.sequencia_evento == evento["sequence"] < estado["sequence"]
+    assert historico.sha256_evento == sha256_documento(evento) != estado["last_event_sha256"]
+    assert historico.sha256_imagem == hashlib.sha256(historico.selecao.executavel.read_bytes()).hexdigest()
+    assert historico.sha256_evidencia == hashlib.sha256(resultado.evidencia.read_bytes()).hexdigest()
+    assert tuple(caminho.read_bytes() for caminho in arquivos) == antes
+    assert not (preparacao.diario.parent / "health").exists()
+
+
+def test_inspecao_historica_recusa_vinculo_original_divergente(operacao):
+    contexto, preparacao, _, _ = operacao
+    _avancar(operacao)
+
+    def adulterar(eventos):
+        eventos[-1]["validation"] = "APPLICATION_SELECTOR_PUBLISHED:" + "0" * 64
+        _acrescentar_evento(eventos, "HEALTH_VALIDATED", "APPLICATION_PUBLISHED")
+
+    _reescrever_diario(preparacao, contexto, adulterar)
+    with pytest.raises(coordenador.PublicacaoCoordenadaError, match="diário diverge da evidência"):
+        _inspecionar(operacao)
 
 
 def test_evento_publicado_com_estado_corrente_antigo_e_recusado(operacao):

@@ -184,6 +184,119 @@ def test_diagnostico_reutiliza_um_mutex_preserva_instalacao_e_vincula_publicacao
     assert not hasattr(resultado, "continuidade_autorizada")
 
 
+@contextmanager
+def _abrir_sessao(fixture, backend, **opcoes):
+    contexto, preparacao, _, _ = fixture
+    operacao_id = preparacao.operacao_id
+    with diagnostico.coordenador._exclusividade_inspecao_publicacao(
+        contexto, operacao_id, **_opcoes(backend_mutex=backend, **opcoes),
+    ) as verificar_acl:
+        with diagnostico._executar_diagnostico_sob_exclusividade(contexto, operacao_id, verificar_acl) as sessao:
+            yield sessao
+
+
+def test_sessao_conserva_provas_e_bloqueios_ate_encerrar(publicada, supervisor_simulado, monkeypatch):
+    fixture, artefato = publicada
+    sim = supervisor_simulado
+    fixar_leitura = diagnostico._fixar_leitura
+    bloqueados = []
+
+    @contextmanager
+    def observar_bloqueio(caminho):
+        with fixar_leitura(caminho):
+            assert len(sim.backend.adquiridos) == 1 and not sim.backend.liberados
+            bloqueados.append(caminho)
+            yield
+            assert not sim.backend.liberados
+            assert bloqueados.pop() == caminho
+
+    monkeypatch.setattr(diagnostico, "_fixar_leitura", observar_bloqueio)
+    verificar_nonce = saude.validar_nonce_execucao_saude
+    nonces_verificados = []
+
+    def observar_nonce(tentativa, execucao, nonce):
+        nonces_verificados.append(nonce)
+        verificar_nonce(tentativa, execucao, nonce)
+
+    monkeypatch.setattr(saude, "validar_nonce_execucao_saude", observar_nonce)
+    with _abrir_sessao(fixture, sim.backend) as sessao:
+        assert bloqueados == [fixture[0].caminhos.banco, artefato.selecao.executavel]
+        assert not sim.backend.liberados and len(sim.backend.adquiridos) == 1
+        if sys.platform == "win32":
+            for caminho in bloqueados:
+                with pytest.raises(OSError), caminho.open("r+b"):
+                    pytest.fail("O arquivo aceitou abertura para escrita durante a sessão.")
+        assert sessao.recibo_tentativa.sha256 == saude.sha256_documento_saude(sessao.tentativa)
+        assert sessao.recibo_execucao.sha256 == saude.sha256_documento_saude(sessao.execucao)
+        assert sessao.resultado.nonce_sha256 == sessao.tentativa.nonce_sha256 == sessao.execucao.nonce_sha256
+        assert sessao.tentativa.publication.publication_event_sha256 == artefato.sha256_evento
+        sessao.revalidar()
+        assert nonces_verificados == [sim.nonce, sim.nonce]
+
+    assert not bloqueados
+    assert sim.backend.liberados == [sim.backend.adquiridos[0][2]]
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="sessão.*encerrada"):
+        sessao.revalidar()
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="Já existe"):
+        _diagnosticar(fixture)
+    assert sim.eventos.count("filho criado") == 1
+
+
+def test_revalidacao_da_sessao_recusa_registro_divergente_mas_documentalmente_valido(publicada, supervisor_simulado):
+    fixture, _ = publicada
+    sim = supervisor_simulado
+    with _abrir_sessao(fixture, sim.backend) as sessao:
+        caminho = sim.pasta / saude.NOME_EXECUCAO
+        processo = replace(sessao.execucao.process, creation_time=sessao.execucao.process.creation_time + 1)
+        divergente = replace(sessao.execucao, process=processo)
+        caminho.write_bytes(saude.serializar_documento_saude(divergente))
+        assert saude.inspecionar_artefatos_saude(sim.pasta.parent, sessao.tentativa.publication).execucao == divergente
+        with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="divergem da sessão corrente"):
+            sessao.revalidar()
+
+
+def test_revalidacao_da_sessao_recusa_acl_do_registro_alterada(publicada, supervisor_simulado):
+    fixture, _ = publicada
+    sim = supervisor_simulado
+    acl_valida = _opcoes()["verificar_acl_administrativa"]
+    adulterada = False
+
+    def verificar(caminho, grupo):
+        if adulterada and caminho.name == saude.NOME_EXECUCAO:
+            return {}
+        return acl_valida(caminho, grupo)
+
+    with _abrir_sessao(fixture, sim.backend, verificar_acl_administrativa=verificar) as sessao:
+        adulterada = True
+        with pytest.raises(saude.ContratoSaudeError, match="ACL do artefato"):
+            sessao.revalidar()
+
+
+@pytest.mark.parametrize("fase", ["tentativa", "execucao"])
+@pytest.mark.parametrize("erro", ["ausente", "etapa", "hash"])
+def test_sessao_recusa_recibo_ausente_incompativel_ou_adulterado(publicada, supervisor_simulado, monkeypatch, fase, erro):
+    sim = supervisor_simulado
+    atributo = "reservar_tentativa_saude" if fase == "tentativa" else "publicar_artefato_saude"
+    persistir = getattr(saude, atributo)
+
+    def adulterar(*args, **kwargs):
+        recibo = persistir(*args, **kwargs)
+        assert recibo.comprovada
+        if erro == "ausente":
+            return None
+        if erro == "etapa":
+            return replace(recibo, etapa=saude.EtapaPersistenciaSaude.SINCRONIZACAO)
+        return replace(recibo, sha256="f" * 64)
+
+    monkeypatch.setattr(saude, atributo, adulterar)
+    with pytest.raises(diagnostico.DiagnosticoPublicadoError, match="Persistência não comprovada"):
+        with _abrir_sessao(publicada[0], sim.backend):
+            pytest.fail("Uma sessão foi aberta com recibo inválido.")
+    assert sim.eventos.count("filho criado") == int(fase == "execucao")
+    assert not (sim.pasta / saude.NOME_FALHA).exists()
+    assert len(sim.backend.adquiridos) == 1 and sim.backend.liberados == [sim.backend.adquiridos[0][2]]
+
+
 @pytest.mark.parametrize("tipo", ["vazio", "truncado"])
 def test_tentativa_preexistente_impede_reexecucao(publicada, supervisor_simulado, tipo):
     sim = supervisor_simulado
@@ -399,8 +512,12 @@ def test_recusa_new_com_evidencia_fisica_em_manutencao_restrita(operacao, monkey
 ])
 def test_recusa_controles_administrativos(publicada, monkeypatch, opcao, valor):
     _recusar_processo(monkeypatch)
+    fixture, _ = publicada
     with pytest.raises(diagnostico.DiagnosticoPublicadoError):
-        _diagnosticar(publicada[0], **{opcao: valor})
+        _diagnosticar(fixture, **{opcao: valor})
+    assert not (fixture[1].diario.parent / saude.NOME_DIRETORIO_SAUDE).exists()
+    if opcao == "backend_mutex":
+        assert len(valor.adquiridos) == 1 and valor.liberados == [valor.adquiridos[0][2]]
 
 
 @pytest.mark.parametrize("argumentos,variaveis", [

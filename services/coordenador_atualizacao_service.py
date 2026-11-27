@@ -306,15 +306,18 @@ class ArtefatoPublicacaoValidado:
     sha256_evidencia: str
     sha256_manifesto: str
     sha256_assinatura: str
+    sequencia_evento: int
+    sha256_evento: str
 
 
 @dataclass(frozen=True, slots=True)
 class ResultadoPublicacaoAplicacao:
     """Retrato da inspeção sob mutex.
 
-    `evidencia` identifica a prova física integralmente validada. Ela pode
-    existir em manutenção restrita. Decisões de continuidade devem usar
-    `continuidade_autorizada` de uma inspeção atual, sob exclusividade.
+    `evidencia` identifica a prova física. `publicacao_historica` exige
+    também o vínculo ao evento original e pode existir em estados posteriores.
+    O `artefato` para a sessão corrente exige `continuidade_autorizada`
+    de uma inspeção atual, sob exclusividade.
     """
 
     operacao_id: str
@@ -323,6 +326,7 @@ class ResultadoPublicacaoAplicacao:
     evidencia: Path | None
     _diario_e_manutencao_confirmados: bool = False
     artefato: ArtefatoPublicacaoValidado | None = None
+    publicacao_historica: ArtefatoPublicacaoValidado | None = None
 
     @property
     def continuidade_autorizada(self) -> bool:
@@ -1602,16 +1606,19 @@ def _inspecionar_publicacao(contexto, diretorio, estado, verificar_acl):
             contexto, estado_atual.value, operacao_id, estado_atual,
         ))
     )
-    artefato = None
-    if conclusao_confirmada:
+    historico = None
+    if evento is not None:
         imagem = next(item for item in inventario["files"] if item["path"] == NOME_EXECUTAVEL_PAYLOAD)
-        artefato = ArtefatoPublicacaoValidado(
+        historico = ArtefatoPublicacaoValidado(
             candidato, pacote.versao_aplicativo_destino, pacote.versao_schema_destino,
             imagem["sha256"], hash_seletor, sha256_documento(evidencia),
             pacote.manifesto_sha256, pacote.assinatura_sha256,
+            evento["sequence"], sha256_documento(evento),
         )
     return ResultadoPublicacaoAplicacao(
-        operacao_id, estado_atual, observado, evidencia_path, conclusao_confirmada, artefato,
+        operacao_id, estado_atual, observado, evidencia_path, conclusao_confirmada,
+        artefato=historico if conclusao_confirmada else None,
+        publicacao_historica=historico,
     )
 
 
