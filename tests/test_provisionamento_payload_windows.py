@@ -44,15 +44,46 @@ def layout(tmp_path):
 
 
 def _powershell(comando, **variaveis):
+    # O Windows PowerShell precisa montar seu próprio caminho de módulos.
+    ambiente = {
+        nome: valor
+        for nome, valor in {**os.environ, **variaveis}.items()
+        if nome.upper() != "PSMODULEPATH"
+    }
     return subprocess.run(
         [str(POWERSHELL), "-NoProfile", "-NonInteractive", "-Command", comando],
-        env={**os.environ, **variaveis},
+        env=ambiente,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=60,
     )
+
+
+def test_powershell_usa_modulos_nativos_sem_alterar_ambiente_python(monkeypatch, tmp_path):
+    modulo_herdado = str(tmp_path / "PowerShell7" / "Modules")
+    caminho_herdado = os.pathsep.join(
+        filter(None, (modulo_herdado, os.environ.get("PSModulePath")))
+    )
+    monkeypatch.setenv("PSModulePath", caminho_herdado)
+
+    resultado = _powershell(
+        r"""
+        $ErrorActionPreference = 'Stop'
+        if (($env:PSModulePath -split ';') -contains $env:PDV_TEST_MODULO_HERDADO) {
+            throw 'O subprocesso herdou o caminho de módulos do Python.'
+        }
+        $stream = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes('Sistema-PDV'))
+        try { (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+        finally { $stream.Dispose() }
+        """,
+        PDV_TEST_MODULO_HERDADO=modulo_herdado,
+    )
+
+    assert resultado.returncode == 0, resultado.stderr
+    assert resultado.stdout.strip().lower() == hashlib.sha256(b"Sistema-PDV").hexdigest()
+    assert os.environ["PSModulePath"] == caminho_herdado
 
 
 def _validar(layout):
