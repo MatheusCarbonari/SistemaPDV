@@ -44,7 +44,7 @@ jobs:
         continue-on-error: true # Diagnóstico não altera o critério dos testes reais.
         shell: pwsh
         run: |
-          python -B .github/scripts/diagnostico_appcontainer_runner.py
+          python -B -c "import runpy; runpy.run_path('.github/scripts/diagnostico_appcontainer_runner.py', run_name='__main__')"
           if ($LASTEXITCODE -ne 0) { throw 'Sondagem não concluída' }
 
       - name: Executar dois testes AppContainer reais
