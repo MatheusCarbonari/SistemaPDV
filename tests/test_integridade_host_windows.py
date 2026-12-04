@@ -113,7 +113,23 @@ def test_verificador_externo_windows(host, caso):
         "Assert-HostInventory $env:PDV_TEST_ROOT $env:PDV_TEST_PIN",
         PDV_TEST_ROOT=str(maintenance), PDV_TEST_PIN="0" * 64 if caso == "sem_pin" else digest,
     )
-    assert (resultado.returncode == 0) == (caso == "legitimo"), resultado.stderr
+    if caso == "legitimo":
+        assert resultado.returncode == 0, resultado.stderr
+        return
+    motivo = {
+        "sem_pin": "referência autenticada de integridade está ausente ou é inválida",
+        "dll": "diverge do inventário protegido",
+        "exe": "diverge do inventário protegido",
+        "arquivo_ausente": "arquivos ausentes ou inesperados",
+        "arquivo_extra": "arquivo inesperado ou incompatível",
+        "pasta_extra": "diretório inesperado ou incompatível",
+        "inventario_ausente": "OpenSingleLinkFile",
+        "inventario_alterado": "diverge do pin autenticado",
+        "inventario_forjado": "diverge do pin autenticado",
+        "hardlink": "exatamente um vinculo fisico",
+    }[caso]
+    assert resultado.returncode != 0
+    assert motivo in " ".join(resultado.stderr.split()), resultado.stderr
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="junction Windows")
