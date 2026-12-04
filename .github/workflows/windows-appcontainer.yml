@@ -40,6 +40,13 @@ jobs:
           python -m pip check
           if ($LASTEXITCODE -ne 0) { throw 'Dependencias incompatíveis' }
 
+      - name: Sondar propriedades do token no runner
+        continue-on-error: true # Diagnóstico não altera o critério dos testes reais.
+        shell: pwsh
+        run: |
+          python -B .github/scripts/diagnostico_appcontainer_runner.py
+          if ($LASTEXITCODE -ne 0) { throw 'Sondagem não concluída' }
+
       - name: Executar dois testes AppContainer reais
         shell: pwsh
         run: |
