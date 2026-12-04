@@ -26,6 +26,25 @@ $relatorio = Join-Path $saida 'appcontainer-results.xml'
 try {
     New-LocalUser -Name $nome -Password $segura -PasswordNeverExpires -AccountNeverExpires -UserMayNotChangePassword | Out-Null
     $criada = $true
+    # Provisiona o perfil de primeira utilizacao antes de carregar HKCU.
+    # CreateProfile exige admin, usado somente na VM descartavel do runner.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class PdvCiUserProfile {
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    public static extern int CreateProfile(string sid, string user, StringBuilder path, uint pathLength);
+}
+'@
+    $sidUsuario = (Get-LocalUser -Name $nome).SID.Value
+    $caminhoPerfil = [Text.StringBuilder]::new(1024)
+    $hresult = [PdvCiUserProfile]::CreateProfile(
+        $sidUsuario, $nome, $caminhoPerfil, [uint32]$caminhoPerfil.Capacity
+    )
+    if ($hresult -ne 0) {
+        throw ('Falha ao provisionar perfil padrao: HRESULT 0x{0:x8}' -f ($hresult -band 0xffffffff))
+    }
     # A conta nao recebe associacao ao grupo Administradores.
     $membros = @(Get-LocalGroupMember -Group 'Administrators' -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -eq $identidade })
@@ -42,16 +61,10 @@ param([Parameter(Mandatory=$true)][string]$Python, [Parameter(Mandatory=$true)][
 $ErrorActionPreference = 'Stop'
 $env:TEMP = $Output
 $env:TMP = $Output
-# O perfil da conta e carregado pelo Start-Process -LoadUserProfile.
-# O diretorio de dados deste ensaio e proprio, sob ACL da conta padrao,
-# e nao aponta para o perfil administrativo do runner.
-$env:LOCALAPPDATA = Join-Path $Output 'LocalAppData'
-$null = New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA
-if (-not (Test-Path -LiteralPath 'Registry::HKEY_CURRENT_USER\\Volatile Environment')) {
-    # HKCU deve estar acessivel para a conta do processo.
-    if (-not (Test-Path -LiteralPath 'Registry::HKEY_CURRENT_USER\\Software')) {
-        throw 'HKCU indisponivel para a conta padrao.'
-    }
+# Perfil da conta inicializado por CreateProfile e carregado pelo processo.
+$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
+if (-not $env:LOCALAPPDATA -or -not (Test-Path -LiteralPath $env:LOCALAPPDATA)) {
+    throw 'Perfil LocalAppData da conta padrao indisponivel.'
 }
 $testes = @(
     'tests/test_integridade_host_windows.py::test_sid_diagnostico_e_deterministico_e_recusa_perfil_existente',
