@@ -13,6 +13,11 @@ O código legado deve ser examinado antes de qualquer alteração. Planejado NÃ
 - Preservar dados do estabelecimento; nunca apagar ou recriar um banco real como atalho.
 - Não executar commit, push, merge ou alterações destrutivas fora do pedido.
 - Executar e relatar testes pertinentes; distinguir não testado de aprovado.
+- Ao concluir qualquer tarefa que altere arquivos, apresentar um relatório compacto, de preferência em tabela, com:
+  - Totais de arquivos criados, modificados e excluídos e de linhas adicionadas e removidas.
+  - Uma linha por arquivo, com status e contagem Git de linhas adicionadas e removidas. Use como texto do link o nome real e exato do arquivo, incluindo extensão, e preserve o caminho navegável no Codex Desktop. Use o caminho relativo ao repositório no texto quando precisar desambiguar, sem substituir o nome por uma descrição genérica.
+  - Resumo objetivo da implementação, dos testes executados e das eventuais pendências.
+  - Usar dados reais do Git, incluindo arquivos novos ainda não rastreados. Distinguir as mudanças desta tarefa das preexistentes e contar apenas as da entrega atual.
 - Criar ou atualizar documentação quando uma decisão mudar.
 
 ## Arquitetura-alvo (não necessariamente implementada)

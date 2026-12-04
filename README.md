@@ -326,6 +326,31 @@ python -m pytest -q
 
 Na auditoria final do Marco 2, a suíte completa aprovou 1.078 testes automatizados.
 
+### Testes Windows com AppContainer
+
+Os testes `test_sid_diagnostico_e_deterministico_e_recusa_perfil_existente` e
+`test_dacl_efetiva_com_appcontainer_real_suspenso` criam perfis AppContainer reais.
+Na sandbox Windows do Codex, `CreateAppContainerProfile` retornou `0x80070002`
+(`ERROR_FILE_NOT_FOUND`). A causa interna exata da restrição não foi identificada.
+Em 04/12/2026, a execução pontual fora da sandbox, com autorização específica e
+sem elevação administrativa, teve 2 aprovados, 0 falhas e 0 pulados.
+
+No Codex, solicite autorização pontual para executar somente os dois testes
+abaixo fora da sandbox. O mesmo comando pode ser executado no PowerShell normal
+a partir da raiz do repositório.
+
+```powershell
+$appContainerTemp = Join-Path ([IO.Path]::GetTempPath()) ('pdv-appcontainer-' + [guid]::NewGuid().ToString('N'))
+.\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider --basetemp $appContainerTemp -vv -rs `
+  tests/test_integridade_host_windows.py::test_sid_diagnostico_e_deterministico_e_recusa_perfil_existente `
+  tests/test_integridade_host_windows.py::test_dacl_efetiva_com_appcontainer_real_suspenso
+```
+
+Investigue falhas em outras máquinas. O mesmo HRESULT pode ter outra causa.
+Preserve os critérios dos testes, sem desabilitá-los, enfraquecê-los ou adicionar
+skips automáticos. Uma VM Windows dedicada poderá ser adotada futuramente.
+O desenvolvimento atual pode continuar com a execução pontual.
+
 ## Estado de desenvolvimento
 
 - Marco 2 concluído e homologado no escopo definido.
