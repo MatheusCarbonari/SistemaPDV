@@ -12,12 +12,26 @@ $principal = [Security.Principal.WindowsPrincipal]::new($identidade)
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'O executor ainda possui privilegios administrativos.'
 }
-$perfil = [Environment]::GetFolderPath('UserProfile')
-$appLocal = [Environment]::GetFolderPath('LocalApplicationData')
-$appRoaming = [Environment]::GetFolderPath('ApplicationData')
-if (-not $perfil -or -not $appLocal -or -not $appRoaming -or -not (Test-Path -LiteralPath $perfil -PathType Container)) {
-    throw 'Perfil da conta padrao nao carregado.'
+# Validar hive de registro e ProfileList pelo SID do usuario efetivo.
+# A API de pastas conhecidas pode retornar vazio no primeiro logon.
+$sid = $identidade.User.Value
+$hiveCarregado = Test-Path -LiteralPath "Registry::HKEY_USERS\$sid"
+$registroPerfil = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
+$temRegistroPerfil = Test-Path -LiteralPath $registroPerfil
+Write-Host "PERFIL_CONTA_PADRAO: hive_carregado=$hiveCarregado perfil_registrado=$temRegistroPerfil"
+if (-not $hiveCarregado -or -not $temRegistroPerfil) {
+    throw 'Perfil e hive de registro da conta padrao nao estao carregados.'
 }
+$perfil = [Environment]::ExpandEnvironmentVariables(
+    (Get-ItemProperty -LiteralPath $registroPerfil).ProfileImagePath
+)
+if (-not [IO.Path]::IsPathRooted($perfil) -or -not (Test-Path -LiteralPath $perfil -PathType Container)) {
+    throw 'Diretorio de perfil para o SID corrente nao esta disponivel.'
+}
+$appLocal = Join-Path $perfil 'AppData\Local'
+$appRoaming = Join-Path $perfil 'AppData\Roaming'
+New-Item -ItemType Directory -Path $appLocal -Force | Out-Null
+New-Item -ItemType Directory -Path $appRoaming -Force | Out-Null
 $env:USERPROFILE = $perfil
 $env:HOME = $perfil
 $env:LOCALAPPDATA = $appLocal
