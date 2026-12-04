@@ -1,4 +1,4 @@
-name: Windows AppContainer - piloto
+name: Windows AppContainer - piloto de conta padrao
 
 on:
   push:
@@ -37,17 +37,11 @@ jobs:
           python -m pip check
           if ($LASTEXITCODE -ne 0) { throw 'Dependencias incompatíveis' }
 
-      - name: Sondar propriedades do token no runner
-        continue-on-error: true # Diagnóstico não altera o critério dos testes reais.
+      - name: Executar AppContainer sob conta Windows padrao
         shell: pwsh
         run: |
-          python -B -c "import runpy; runpy.run_path('.github/scripts/diagnostico_appcontainer_runner.py', run_name='__main__')"
-          if ($LASTEXITCODE -ne 0) { throw 'Sondagem não concluída' }
-
-      - name: Executar dois testes AppContainer como conta Windows padrao
-        shell: pwsh
-        run: |
-          & .github/scripts/invoke-appcontainer-standard-user.ps1 -PythonPath (Get-Command python).Source -WorkspacePath $env:GITHUB_WORKSPACE
+          & .\\.github\\scripts\\executar_appcontainer_conta_padrao.ps1 -Python (Get-Command python).Source
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no runner padrao' }
 
       - name: Exigir exatamente dois testes aprovados e nenhum skip
         if: always()
