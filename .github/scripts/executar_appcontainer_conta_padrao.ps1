@@ -42,10 +42,16 @@ param([Parameter(Mandatory=$true)][string]$Python, [Parameter(Mandatory=$true)][
 $ErrorActionPreference = 'Stop'
 $env:TEMP = $Output
 $env:TMP = $Output
-# Evita herdar o LOCALAPPDATA da conta administrativa do runner.
-$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
-if (-not $env:LOCALAPPDATA -or -not (Test-Path $env:LOCALAPPDATA)) {
-    throw 'Perfil local da conta padrao nao foi carregado.'
+# O perfil da conta e carregado pelo Start-Process -LoadUserProfile.
+# O diretorio de dados deste ensaio e proprio, sob ACL da conta padrao,
+# e nao aponta para o perfil administrativo do runner.
+$env:LOCALAPPDATA = Join-Path $Output 'LocalAppData'
+$null = New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA
+if (-not (Test-Path -LiteralPath 'Registry::HKEY_CURRENT_USER\\Volatile Environment')) {
+    # HKCU deve estar acessivel para a conta do processo.
+    if (-not (Test-Path -LiteralPath 'Registry::HKEY_CURRENT_USER\\Software')) {
+        throw 'HKCU indisponivel para a conta padrao.'
+    }
 }
 $testes = @(
     'tests/test_integridade_host_windows.py::test_sid_diagnostico_e_deterministico_e_recusa_perfil_existente',
