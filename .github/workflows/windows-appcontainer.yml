@@ -63,7 +63,7 @@ jobs:
             'test_dacl_efetiva_com_appcontainer_real_suspenso'
           )
           if ($casos.Count -ne 2) { throw "Esperados 2 testes, encontrados $($casos.Count)" }
-          if (@($casos | Select-Object -ExpandProperty name -Unique).Count -ne 2) {
+          if (@($casos | ForEach-Object { $_.GetAttribute('name') } | Select-Object -Unique).Count -ne 2) {
             throw 'Nomes de teste duplicados no relatorio'
           }
           foreach ($caso in $casos) {

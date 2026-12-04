@@ -50,5 +50,9 @@ $testes = @(
     'tests/test_integridade_host_windows.py::test_sid_diagnostico_e_deterministico_e_recusa_perfil_existente',
     'tests/test_integridade_host_windows.py::test_dacl_efetiva_com_appcontainer_real_suspenso'
 )
+Write-Host 'SONDAGEM_PROCESSO_FILHO_CONTA_PADRAO:'
+& $PythonPath -B -c "import runpy; runpy.run_path('.github/scripts/diagnostico_appcontainer_runner.py', run_name='__main__')"
+if ($LASTEXITCODE -ne 0) { Write-Warning 'Sondagem nao concluida; criterio do pytest permanece inalterado.' }
+
 & $PythonPath -B -m pytest -p no:cacheprovider -vv --tb=short "--junitxml=$ReportPath" @testes
 exit $LASTEXITCODE
