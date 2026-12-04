@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - ci/windows-appcontainer-probe
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -47,15 +44,10 @@ jobs:
           python -B -c "import runpy; runpy.run_path('.github/scripts/diagnostico_appcontainer_runner.py', run_name='__main__')"
           if ($LASTEXITCODE -ne 0) { throw 'Sondagem não concluída' }
 
-      - name: Executar dois testes AppContainer reais
+      - name: Executar dois testes AppContainer como conta Windows padrao
         shell: pwsh
         run: |
-          $testes = @(
-            'tests/test_integridade_host_windows.py::test_sid_diagnostico_e_deterministico_e_recusa_perfil_existente'
-            'tests/test_integridade_host_windows.py::test_dacl_efetiva_com_appcontainer_real_suspenso'
-          )
-          python -B -m pytest -p no:cacheprovider -vv --tb=short --junitxml=appcontainer-results.xml @testes
-          if ($LASTEXITCODE -ne 0) { throw 'Testes AppContainer falharam' }
+          & .github/scripts/invoke-appcontainer-standard-user.ps1 -PythonPath (Get-Command python).Source -WorkspacePath $env:GITHUB_WORKSPACE
 
       - name: Exigir exatamente dois testes aprovados e nenhum skip
         if: always()
@@ -71,6 +63,9 @@ jobs:
             'test_dacl_efetiva_com_appcontainer_real_suspenso'
           )
           if ($casos.Count -ne 2) { throw "Esperados 2 testes, encontrados $($casos.Count)" }
+          if (@($casos | Select-Object -ExpandProperty name -Unique).Count -ne 2) {
+            throw 'Nomes de teste duplicados no relatorio'
+          }
           foreach ($caso in $casos) {
             $nome = $caso.GetAttribute('name')
             if ($nome -notin $esperados) { throw "Teste inesperado: $nome" }
