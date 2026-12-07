@@ -87,10 +87,7 @@ def importar_checkpoint(
         raise ImportacaoCheckpointError(str(erro)) from erro
 
 
-def _importar_sob_exclusividade(
-    contexto, registro, envelope, obter_contexto_provisionado, prova, exigir_prova_atual,
-    verificar_acl,
-):
+def _abrir_area_checkpoint(contexto, verificar_acl):
     caminhos = contexto.caminhos
     diretorio = caminhos.administrativo / NOME_DIRETORIO
     destino = diretorio / NOME_CHECKPOINT
@@ -123,6 +120,15 @@ def _importar_sob_exclusividade(
 
     comprovar_area()
     validar_identidade_comercial_para_manutencao(contexto)
+    return destino, ler, comprovar_arquivo
+
+
+def _importar_sob_exclusividade(
+    contexto, registro, envelope, obter_contexto_provisionado, prova, exigir_prova_atual,
+    verificar_acl,
+):
+    destino, ler, comprovar_arquivo = _abrir_area_checkpoint(contexto, verificar_acl)
+    diretorio = destino.parent
     provisionado = obter_contexto_provisionado()
     identidade = codec.IdentidadeCheckpoint(
         contexto.instalacao_id, contexto.produto_id, contexto.ambiente_id,
@@ -196,12 +202,12 @@ def _importar_sob_exclusividade(
     return ResultadoImportacaoCheckpoint(sequencia, validado.sha256, operacao)
 
 
-def _obter_prova(identidade, provedor):
+def _obter_prova(identidade, provedor, *, finalidade=FINALIDADE_IMPORTACAO):
     desafio = token_bytes(32)
     ultimo = monotonic_ns()
-    prova = provedor.obter_prova(identidade, finalidade=FINALIDADE_IMPORTACAO, desafio=desafio)
+    prova = provedor.obter_prova(identidade, finalidade=finalidade, desafio=desafio)
     if (type(prova) is not codec.ProvaHorarioConfiavel
-            or prova.identidade != identidade or prova.finalidade != FINALIDADE_IMPORTACAO
+            or prova.identidade != identidade or prova.finalidade != finalidade
             or type(prova.desafio) is not bytes or prova.desafio != desafio):
         raise ImportacaoCheckpointError("Prova UTC indisponível ou desvinculada da operação.")
     if (
