@@ -9,8 +9,14 @@ import pytest
 from services import checkpoint_confianca_grafica_service as codec
 from services import confianca_grafica_service as grafica
 from services import recuperacao_checkpoint_grafico_service as b3
-from tests.test_checkpoint_confianca_grafica_service import documentos, selar, snapshot
-from tests.test_confianca_grafica_service import base64_canonica, canonico, vetor
+from tests.test_checkpoint_confianca_grafica_service import documentos as fixture_documentos
+from tests.test_checkpoint_confianca_grafica_service import selar, snapshot
+from tests.test_confianca_grafica_service import base64_canonica, canonico
+from tests.test_confianca_grafica_service import vetor as fixture_vetor
+
+# Expõe as fixtures importadas com os nomes esperados pelo pytest.
+documentos = fixture_documentos
+vetor = fixture_vetor
 
 
 def fronteira(valor):

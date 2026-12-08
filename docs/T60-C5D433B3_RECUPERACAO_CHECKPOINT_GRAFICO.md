@@ -61,16 +61,18 @@ Nesta fase, a recuperação local dispensa autoridade e registro remotos.
 O verificador externo permanece isolado e o protocolo abaixo serve de
 referência para uma arquitetura futura. O modelo offline confia no UTC da
 sessão Windows dentro dos limites acima. O provisionamento confiável do
-checkpoint e a entrada do host ainda precisam de integração. O caixa
+checkpoint e a entrada do host ficam reservados ao B4. O B3 disponibiliza
+o serviço interno e a inspeção, sem comando operacional no host. O caixa
 continua fora desse fluxo.
 
-### Pendências antes da integração
+### Delimitação e verificação
 
-- Exigir confirmação explícita da operação na futura entrada do host, vinculada
-  ao checkpoint e ao candidato inspecionados.
-- Antes do merge, executar o fluxo local com barreiras reais de volume NTFS
-  e reabrir o checkpoint em processo independente. Os testes simulados atuais
-  não comprovam esse cenário de recuperação.
+- No B4, exigir confirmação explícita vinculada ao checkpoint e ao candidato
+  inspecionados e usar o provisionamento confiável da instalação.
+- A auditoria B3 confirmou cinco casos reais em NTFS, com cortes de processo
+  e reabertura autenticada independente. O vínculo ao host instalado e a
+  fonte das DACLs foram isolados no ensaio. Ele cobre interrupções de processo
+  com Windows ativo. A homologação do host instalado continua reservada ao B4.
 - A detecção de restauração integral de um estado antigo permanece fora da
   garantia desta versão.
 
