@@ -6,10 +6,15 @@ from pathlib import Path
 
 from services.contexto_instalacao_service import PRODUTO_ID
 from services.layout_publicavel_service import (
-    IntegridadePayloadError, TAMANHO_MAXIMO_INTEGRIDADE, _exigir_entrada_regular,
-    _inventariar_payload, _ler_json_canonico, serializar_json_canonico,
+    MAXIMO_ARQUIVOS_PAYLOAD,
+    TAMANHO_MAXIMO_INTEGRIDADE,
+    IntegridadePayloadError,
+    _calcular_sha256,
+    _exigir_entrada_regular,
+    _inventariar_payload,
+    _ler_json_canonico,
+    serializar_json_canonico,
 )
-
 
 NOME_INVENTARIO_HOST = "maintenance-host-integrity.json"
 NOME_EXECUTAVEL_HOST = "Sistema-PDV-Maintenance.exe"
@@ -22,21 +27,57 @@ def inventariar_host(raiz: Path) -> dict:
     _exigir_entrada_regular(raiz / NOME_EXECUTAVEL_HOST, diretorio=False)
     if {item.name for item in raiz.iterdir()} != {"_internal", NOME_EXECUTAVEL_HOST}:
         raise IntegridadePayloadError("A distribuição do host contém entrada inesperada.")
-    arquivos = list(_inventariar_payload(raiz))
-    if len(arquivos) < 2 or len({item["path"].casefold() for item in arquivos}) != len(arquivos):
+    return _documento_host(runtime, list(_inventariar_payload(raiz)))
+
+
+def _documento_host(runtime, arquivos):
+    if (not 2 <= len(arquivos) <= MAXIMO_ARQUIVOS_PAYLOAD
+            or len({item["path"].casefold() for item in arquivos}) != len(arquivos)):
         raise IntegridadePayloadError("O runtime do host está vazio ou tem caminhos ambíguos.")
-    for pasta in raiz.rglob("*"):
+    for pasta in runtime.rglob("*"):
         if pasta.is_dir() and not any(pasta.iterdir()):
             raise IntegridadePayloadError("O runtime do host contém diretório vazio.")
     return {"contract_version": 1, "files": arquivos, "product_id": PRODUTO_ID}
 
 
 def validar_integridade_host(raiz: Path, inventario: Path, sha256_confiavel: str) -> None:
+    dados = _inventario_autenticado(inventario, sha256_confiavel)
+    _comparar_inventario(dados, inventariar_host(raiz))
+
+
+def _inventario_autenticado(inventario, sha256_confiavel):
     if not re.fullmatch(r"[0-9a-f]{64}", sha256_confiavel) or sha256_confiavel == "0" * 64:
         raise IntegridadePayloadError("O inventário do host carece de pin confiável.")
     documento = _ler_json_canonico(inventario, TAMANHO_MAXIMO_INTEGRIDADE, IntegridadePayloadError)
     dados = serializar_json_canonico(documento) + b"\n"
     if hashlib.sha256(dados).hexdigest() != sha256_confiavel:
         raise IntegridadePayloadError("O inventário do host diverge do pin confiável.")
-    if dados != serializar_json_canonico(inventariar_host(raiz)) + b"\n":
+    return dados
+
+
+def _comparar_inventario(dados, observado):
+    if dados != serializar_json_canonico(observado) + b"\n":
         raise IntegridadePayloadError("A árvore do host diverge do inventário autenticado.")
+
+
+def validar_integridade_host_instalado(raiz: Path, sha256_confiavel: str) -> None:
+    """Verifica a árvore estável e permite apenas as entradas laterais do Setup."""
+    _exigir_entrada_regular(raiz, diretorio=True)
+    runtime = raiz / "_internal"
+    executavel = raiz / NOME_EXECUTAVEL_HOST
+    inventario = raiz / NOME_INVENTARIO_HOST
+    nomes = {item.name for item in raiz.iterdir()}
+    obrigatorios = {runtime.name, executavel.name, inventario.name}
+    if not obrigatorios <= nomes <= obrigatorios | {"integrity"}:
+        raise IntegridadePayloadError("O host instalado contém entradas incompatíveis.")
+    if "integrity" in nomes:
+        _exigir_entrada_regular(raiz / "integrity", diretorio=True)
+    dados = _inventario_autenticado(inventario, sha256_confiavel)
+    fisico = _exigir_entrada_regular(executavel, diretorio=False)
+    arquivos = [
+        {"path": "_internal/" + item["path"], "size": item["size"], "sha256": item["sha256"]}
+        for item in _inventariar_payload(runtime)
+    ]
+    arquivos.append({"path": executavel.name, "size": fisico.st_size, "sha256": _calcular_sha256(executavel)})
+    arquivos.sort(key=lambda item: item["path"].casefold())
+    _comparar_inventario(dados, _documento_host(runtime, arquivos))
