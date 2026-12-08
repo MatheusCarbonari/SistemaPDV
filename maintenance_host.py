@@ -9,6 +9,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 COMANDO_DIAGNOSTICO = "--t60-diagnosticar-publicacao"
+COMANDO_INSPECAO_GRAFICA = "--t60-inspecionar-checkpoint-grafico"
+COMANDO_RECUPERACAO_GRAFICA = "--t60-recuperar-checkpoint-grafico"
 _ENTRADA_SETUP_GRAFICO = "--t60-setup-graphic-trust"
 _SETUP_SEM_POLITICA = 10
 _SETUP_APTO = 11
@@ -50,6 +52,12 @@ def main() -> int:
         return 5
     if sys.argv[1:] == [_ENTRADA_SETUP_GRAFICO]:
         return _executar_setup_grafico()
+    if len(sys.argv) == 2 and sys.argv[1] in (COMANDO_INSPECAO_GRAFICA, COMANDO_RECUPERACAO_GRAFICA):
+        from services.comandos_checkpoint_grafico_service import (
+            executar_comando_checkpoint,
+        )
+
+        return executar_comando_checkpoint(recuperar=sys.argv[1] == COMANDO_RECUPERACAO_GRAFICA)
     if len(sys.argv) != 3 or sys.argv[1] != COMANDO_DIAGNOSTICO:
         return 2
 
