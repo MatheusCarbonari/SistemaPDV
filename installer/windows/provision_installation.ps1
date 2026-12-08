@@ -1021,12 +1021,97 @@ function Assert-RegistryIdentity([string]$installation) {
     }
 }
 
-function Complete-Provisioning {
+
+function Enter-FinalizationMutex {
+    $name = "Global\Sistema-PDV-$ProductId-$EnvironmentId"
+    $security = [Security.AccessControl.MutexSecurity]::new()
+    $security.SetSecurityDescriptorSddlForm('D:P(A;;GA;;;SY)(A;;GA;;;BA)')
+    $created = $false
+    $mutex = [Threading.Mutex]::new($true, $name, [ref]$created, $security)
+    if (-not $created) {
+        $mutex.Dispose()
+        throw "A exclusividade administrativa da finalização não foi comprovada."
+    }
+    return $mutex
+}
+
+function Assert-InstallingState([string]$statePath) {
+    $null = Assert-RegularEntry $statePath $false
+    $state = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($state.contract_version -isnot [int] -or $state.contract_version -ne 1 -or
+        $state.product_id -cne $ProductId -or $state.environment_id -cne $EnvironmentId -or
+        $state.installation_id -cne $InstallationId -or $state.status -cne "INSTALLING") {
+        throw "A finalização exige o estado INSTALLING da mesma instalação."
+    }
+}
+
+function Invoke-GraphicSetupHost([string]$proof) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $InstallRoot "maintenance\Sistema-PDV-Maintenance.exe"
+    $start.WorkingDirectory = [IO.Path]::GetDirectoryName($start.FileName)
+    $start.Arguments = "--t60-setup-graphic-trust"
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.CreateNoWindow = $true
+    # O host congelado e seus subprocessos não precisam do ambiente do chamador.
+    $start.EnvironmentVariables.Clear()
+    $windows = [Environment]::GetFolderPath('Windows')
+    $start.EnvironmentVariables['SystemRoot'] = $windows
+    $start.EnvironmentVariables['WINDIR'] = $windows
+    $start.EnvironmentVariables['PATH'] = [Environment]::SystemDirectory
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        if ($proof) {
+            $process.StandardInput.WriteLine($proof)
+        }
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit(600000)) {
+            try { $process.Kill() } catch [InvalidOperationException] { }
+            throw "O host gráfico não concluiu a chamada do Setup no prazo."
+        }
+        return $process.ExitCode
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
+function Assert-GraphicSetupUnused($key) {
+    if ($null -eq $key -or
+        $key.GetValueNames() -contains "GraphicTrustProvisioningState" -or
+        $key.GetValueNames() -contains "GraphicTrustBootstrapProofSha256" -or
+        $key.GetSubKeyNames() -contains "GraphicTrust") {
+        throw "O provisionamento gráfico já possui estado ou material administrativo."
+    }
+}
+
+function New-GraphicSetupProof($key) {
+    Assert-GraphicSetupUnused $key
+    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [byte[]]::new(32)
+        $random.GetBytes($bytes)
+        $digest = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+        $proof = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+        $key.SetValue("GraphicTrustBootstrapProofSha256", $digest, [Microsoft.Win32.RegistryValueKind]::String)
+        $key.Flush()
+        $key.SetValue("GraphicTrustProvisioningState", "authorized-v1", [Microsoft.Win32.RegistryValueKind]::String)
+        $key.Flush()
+        return $proof
+    }
+    finally {
+        $sha.Dispose()
+        $random.Dispose()
+    }
+}
+
+function Prepare-NewInstallationFinalization {
     $normalizedId = [guid]::ParseExact($InstallationId, "D").ToString("D")
     if ($normalizedId -ne $InstallationId) {
         throw "O GUID da instalação não está normalizado."
     }
-    Assert-NotRunning
+    Assert-NoProcessRunning
     if (-not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
         throw "O executável principal não foi instalado."
     }
@@ -1121,21 +1206,62 @@ function Complete-Provisioning {
         version_id = $VersionId
     }
     Write-NewCanonicalJson $selectorPath $selector
+}
 
-    $statePath = Join-Path (
-        Join-Path $ProgramDataRoot "maintenance"
-    ) "state.json"
-    $currentState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 |
-        ConvertFrom-Json
-    if (
-        $currentState.installation_id -ne $InstallationId -or
-        $currentState.status -ne "INSTALLING"
-    ) {
-        throw "O estado de provisionamento não permite publicar IDLE."
+function Complete-Provisioning {
+    $mutex = Enter-FinalizationMutex
+    try {
+        $statePath = Join-Path (Join-Path $ProgramDataRoot "maintenance") "state.json"
+        Assert-InstallingState $statePath
+        Prepare-NewInstallationFinalization
+
+        # O host já foi autenticado pelo pin protegido no HKLM64 e pelo pin do Setup.
+        $hklm = Open-LocalMachine64 $true
+        try {
+            $key = $hklm.OpenSubKey("$RegistryBase\$InstallationId", $true)
+            try {
+                Assert-GraphicSetupUnused $key
+                $availability = Invoke-GraphicSetupHost ""
+                if ($availability -eq 11) {
+                    $proof = New-GraphicSetupProof $key
+                    $mutex.ReleaseMutex()
+                    $mutex.Dispose()
+                    $mutex = $null
+                    $result = Invoke-GraphicSetupHost $proof
+                    $proof = $null
+                    if ($result -ne 0) {
+                        throw "O host recusou o provisionamento inicial ou deixou resultado incerto."
+                    }
+                    $mutex = Enter-FinalizationMutex
+                    Assert-NoProcessRunning
+                    Assert-TrustedHost $InstallationId $HostIntegritySha256
+                    if ((Get-RegistryText $key "GraphicTrustProvisioningState") -cne "ready-v1") {
+                        throw "O provisionamento gráfico não confirmou sua persistência."
+                    }
+                }
+                elseif ($availability -ne 10) {
+                    throw "A sondagem do host gráfico não comprovou o estado da instalação."
+                }
+            }
+            finally {
+                if ($null -ne $key) { $key.Dispose() }
+            }
+        }
+        finally {
+            $hklm.Dispose()
+        }
+
+        Assert-InstallingState $statePath
+        Replace-Utf8Json $statePath (
+            New-MaintenanceDocument $InstallationId "IDLE"
+        )
     }
-    Replace-Utf8Json $statePath (
-        New-MaintenanceDocument $InstallationId "IDLE"
-    )
+    finally {
+        if ($null -ne $mutex) {
+            $mutex.ReleaseMutex()
+            $mutex.Dispose()
+        }
+    }
 }
 
 Assert-ContractArguments

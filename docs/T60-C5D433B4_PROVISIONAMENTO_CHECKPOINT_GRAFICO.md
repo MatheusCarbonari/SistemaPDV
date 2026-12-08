@@ -33,10 +33,26 @@ restauração integral de estado antigo. Os ensaios desta etapa não comprovam
 durabilidade em perda de energia.
 
 A distribuição atual ainda carece da política raiz aprovada para produção
-e homologação. A tabela de políticas fica vazia. Para habilitar a operação,
-o responsável pela confiança gráfica precisa aprovar os bytes canônicos
-de cada ambiente, incluí-los no runtime e aprovar o novo pin do host.
-Também é necessário ligar o fluxo autenticado do Setup novo à emissão única
-da autorização e à chamada do serviço, enquanto o status protegido ainda é
-`INSTALLING`. O Setup atual não emite essa autorização. Nenhum comando de
-inspeção ou recuperação foi habilitado nesta etapa.
+e homologação. A tabela de políticas fica vazia. Após verificar o pin e a
+árvore instalada, o Setup novo sonda o host por uma entrada privada. Sem
+política aprovada, o Setup conclui a instalação comum em `IDLE`, sem
+autorização gráfica, segredo ou checkpoint.
+
+Com a política aprovada, o Setup grava em HKLM64 o SHA-256 de uma prova
+aleatória de 32 bytes e sincroniza o Registro antes de emitir
+`authorized-v1`. Só o processo lançado pelo Setup recebe a prova original
+pelo stdin redirecionado. O argumento apenas seleciona a entrada privada.
+A comparação com o digest protegido e o consumo da autorização acontecem
+sob o mutex administrativo. A tentativa seguinte com a mesma prova é recusada.
+
+O Setup libera o mutex para que o host possa adquiri-lo e o readquire antes
+de confirmar `ready-v1` e publicar `IDLE`. Nesse intervalo, a instalação
+permanece em `INSTALLING`, e a leitura operacional exige `IDLE`. Falhas
+ou resultados incertos preservam o bloqueio para manutenção. Atualizações,
+instalações anteriores e repetições do Setup seguem sem emissão automática
+de autorização. Este fluxo não tenta reparar uma instalação interrompida.
+
+A habilitação exige as políticas canônicas aprovadas por ambiente, incorporadas
+ao runtime com novo inventário e pin aprovados. A homologação do instalador em
+Windows/NTFS deverá comprovar a cadeia completa. Os comandos de inspeção e
+recuperação permanecem reservados ao B4.2.

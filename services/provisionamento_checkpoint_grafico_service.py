@@ -5,6 +5,7 @@ import subprocess
 from contextlib import contextmanager
 from dataclasses import asdict
 from hashlib import sha256
+from hmac import compare_digest
 from secrets import token_bytes
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ from services.contexto_instalacao_service import (
     _ler_valor_registro,
     resolver_contexto_instalacao,
     validar_identidade_comercial_para_manutencao,
+    verificar_estado_manutencao,
 )
 from services.diagnostico_publicado_service import (
     DiagnosticoPublicadoError,
@@ -45,6 +47,7 @@ from services.layout_publicavel_service import (
 # A distribuição ainda não recebeu material aprovado para nenhum ambiente.
 _RAIZES_APROVADAS: dict[str, bytes] = {}
 _ESTADO = "GraphicTrustProvisioningState"
+_PROVA_SETUP = "GraphicTrustBootstrapProofSha256"
 _MATERIAL = "GraphicTrust"
 _AUTORIZADO = "authorized-v1"
 _INICIADO = "started-v1"
@@ -158,6 +161,9 @@ class _RegistroGrafico:
         except FileNotFoundError:
             return None
 
+    def prova_setup_sha256(self):
+        return _ler_valor_registro(self._chave, _PROVA_SETUP)
+
     def marcar(self, estado):
         w = self._winreg
         w.SetValueEx(self._chave, _ESTADO, 0, w.REG_SZ, estado)
@@ -268,7 +274,21 @@ def obter_contexto_leitura_checkpoint() -> codec.ContextoLeituraCheckpoint:
         contexto = _contexto_host()
         with _RegistroGrafico(contexto) as registro:
             _verificar_host_instalado(contexto, registro)
+            _verificar_arquivo_estado_manutencao(contexto)
+            verificar_estado_manutencao(contexto)
             return _ler_pronto(contexto, registro)
+
+
+def _verificar_arquivo_estado_manutencao(contexto):
+    caminhos = contexto.caminhos
+    verificar = coordenador._verificar_acl_administrativa_windows
+    instalacao = caminhos.estado_manutencao
+    coordenador._acls_publicacao(
+        contexto, verificar, caminhos.raiz_ambiente, (caminhos.manutencao,), protegida=True,
+    )
+    coordenador._acls_publicacao(contexto, verificar, caminhos.manutencao, (instalacao,))
+    _exigir_entrada_regular(instalacao, diretorio=False)
+    return instalacao
 
 
 def _preparar_diretorio_novo(contexto):
@@ -283,12 +303,7 @@ def _preparar_diretorio_novo(contexto):
     coordenador._acls_publicacao(
         contexto, verificar, caminhos.administrativo, (caminhos.descritor_identidade,),
     )
-    instalacao = caminhos.estado_manutencao
-    coordenador._acls_publicacao(
-        contexto, verificar, caminhos.raiz_ambiente, (caminhos.manutencao,), protegida=True,
-    )
-    coordenador._acls_publicacao(contexto, verificar, caminhos.manutencao, (instalacao,))
-    _exigir_entrada_regular(instalacao, diretorio=False)
+    instalacao = _verificar_arquivo_estado_manutencao(contexto)
     estado = _ler_json_administrativo(instalacao, "estado inicial de instalação")
     if (type(estado.get("contract_version")) is not int
             or estado["contract_version"] != CONTRATO_MANUTENCAO_VERSAO
@@ -321,7 +336,19 @@ def _publicar_inicial(contexto, diretorio, material):
     b2._autenticar(relido[0], material)
 
 
-def provisionar_checkpoint_inicial() -> None:
+def sondar_provisionamento_setup() -> bool:
+    """Confere a instalação nova e informa se o host contém uma política aprovada."""
+    with _falhar_sem_expor_material():
+        contexto = _contexto_host()
+        with _RegistroGrafico(contexto) as registro:
+            _verificar_host_instalado(contexto, registro)
+            if registro.estado() is not None or registro.tem_material():
+                raise ProvisionamentoCheckpointError("Já existe estado de provisionamento gráfico.")
+            _preparar_diretorio_novo(contexto)
+            return contexto.ambiente_id in _RAIZES_APROVADAS
+
+
+def provisionar_checkpoint_inicial(*, prova_setup: str | None = None) -> None:
     """Consome a autorização de instalação nova. Nunca reemite uma autorização."""
     with _falhar_sem_expor_material():
         contexto = _contexto_host()
@@ -332,11 +359,16 @@ def provisionar_checkpoint_inicial() -> None:
                 raise ProvisionamentoCheckpointError("Mutex abandonado. Provisionamento recusado.")
             _verificar_host_instalado(contexto, registro)
             estado = registro.estado()
-            if estado == _PRONTO:
+            if estado == _PRONTO and prova_setup is None:
                 _ler_pronto(contexto, registro)
                 return
             if estado != _AUTORIZADO or registro.tem_material():
                 raise ProvisionamentoCheckpointError("Instalação nova sem autorização de provisionamento.")
+            if prova_setup is None or not compare_digest(
+                sha256(bytes.fromhex(grafica._texto(prova_setup, grafica._HASH))).hexdigest(),
+                grafica._texto(registro.prova_setup_sha256(), grafica._HASH),
+            ):
+                raise ProvisionamentoCheckpointError("A prova de uso único do Setup é inválida.")
             identidade = _identidade(contexto)
             key_id = str(uuid4())
             raiz = _configuracao_aprovada(identidade, key_id)

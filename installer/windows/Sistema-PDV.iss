@@ -341,10 +341,10 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
+    ReleaseAdministrativeMutex();
     if not RunHelper(
       'finalize',
-      '-InstallationId ' + QuoteArgument(InstallationId) +
-        ' -MutexOwnedByInstaller',
+      '-InstallationId ' + QuoteArgument(InstallationId),
       False,
       ResultCode
     ) then
