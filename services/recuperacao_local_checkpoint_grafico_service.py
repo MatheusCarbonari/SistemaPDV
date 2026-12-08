@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta, timezone
+import sys
+from time import monotonic_ns
 from typing import Callable
 from uuid import uuid4
 
@@ -16,6 +19,65 @@ from services.instancia_unica_service import adquirir_manutencao_exclusiva
 from services.recuperacao_checkpoint_grafico_service import InspecaoRecuperacao, _inspecionar
 
 FINALIDADE_RECUPERACAO_LOCAL = "graphic-trust-local-recovery:v1"
+_MARGEM_RELOGIO = timedelta(seconds=2)
+_MICROSSEGUNDO = timedelta(microseconds=1)
+_MARGEM_RELOGIO_NS = (_MARGEM_RELOGIO // _MICROSSEGUNDO) * 1000
+_MAX_LEITURA_NS = 1_000_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class _AmostraHorarioWindows:
+    utc: datetime
+    antes_ns: int
+    depois_ns: int
+
+
+def _utc_windows() -> datetime:
+    if sys.platform != "win32":
+        raise b2.ImportacaoCheckpointError("A referência UTC local exige Windows.")
+    return datetime.now(timezone.utc)
+
+
+def _amostrar_horario_windows() -> _AmostraHorarioWindows:
+    antes = monotonic_ns()
+    utc = _utc_windows()
+    depois = monotonic_ns()
+    if not 0 <= depois - antes <= _MAX_LEITURA_NS:
+        raise b2.ImportacaoCheckpointError("Leitura do relógio Windows sem intervalo monotônico válido.")
+    return _AmostraHorarioWindows(utc, antes, depois)
+
+
+class _ReferenciaHorarioWindows:
+    """Observação civil para esta sessão B3, sem garantia sobre a exatidão do UTC."""
+
+    def __init__(self):
+        self._inicio = self._anterior = _amostrar_horario_windows()
+
+    def observar(self) -> tuple[datetime, datetime, datetime]:
+        atual = _amostrar_horario_windows()
+        for base in (self._inicio, self._anterior):
+            civil_ns = ((atual.utc - base.utc) // _MICROSSEGUNDO) * 1000
+            minimo = atual.antes_ns - base.depois_ns
+            maximo = atual.depois_ns - base.antes_ns
+            if minimo < 0 or not minimo - _MARGEM_RELOGIO_NS <= civil_ns <= maximo + _MARGEM_RELOGIO_NS:
+                raise b2.ImportacaoCheckpointError("Relógio Windows incompatível com o avanço monotônico.")
+        self._anterior = atual
+        # Folga operacional nas bordas do contrato, sem estimativa de exatidão UTC.
+        return atual.utc, atual.utc - _MARGEM_RELOGIO, atual.utc + _MARGEM_RELOGIO
+
+
+def _observador_horario(identidade, provedor):
+    if provedor is None:
+        return _ReferenciaHorarioWindows().observar
+    prova, exigir_prova_atual = b2._obter_prova(
+        identidade, provedor, finalidade=FINALIDADE_RECUPERACAO_LOCAL,
+    )
+
+    def observar():
+        exigir_prova_atual()
+        return prova.utc, prova.utc_minimo, prova.utc_maximo
+
+    return observar
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,22 +139,17 @@ def recuperar_checkpoint_local(
     observacao: ObservacaoCheckpointLocal,
     *,
     obter_contexto_provisionado: Callable[[], codec.ContextoLeituraCheckpoint],
-    provedor_horario: codec.ProvedorHorarioConfiavel | None,
+    provedor_horario: codec.ProvedorHorarioConfiavel | None = None,
 ) -> ReciboRecuperacaoLocal:
     """Confirma somente a pendência observada. Uso interno por um host confiável."""
     _exigir_host(contexto)
     if (type(observacao) is not ObservacaoCheckpointLocal
             or observacao.documento.estado is not codec.EstadoCheckpoint.PENDENTE):
         raise b2.ImportacaoCheckpointError("A recuperação exige observação de um checkpoint pendente.")
-    if provedor_horario is None:
-        raise b2.ImportacaoCheckpointError("Prova UTC confiável indisponível.")
-
     identidade = codec.IdentidadeCheckpoint(
         contexto.instalacao_id, contexto.produto_id, contexto.ambiente_id,
     )
-    prova, exigir_prova_atual = b2._obter_prova(
-        identidade, provedor_horario, finalidade=FINALIDADE_RECUPERACAO_LOCAL,
-    )
+    observar_horario = _observador_horario(identidade, provedor_horario)
     with adquirir_manutencao_exclusiva(contexto) as exclusivo:
         _exigir_mutex(exclusivo)
         destino, ler, provisionado, original, checkpoint, atual = _ler_sob_mutex(
@@ -104,34 +161,41 @@ def recuperar_checkpoint_local(
             )
         if atual != observacao:
             raise b2.ImportacaoCheckpointError("O checkpoint mudou desde a inspeção.")
-        exigir_prova_atual()
         pendente = checkpoint.pendente
         candidato = pendente.candidate
         registro = candidato.historico.registro
         piso = candidato.last_confirmed_utc
-        for utc in (prova.utc_minimo, prova.utc_maximo):
-            grafica._vigencia(
-                registro.issued_at_utc, registro.expires_at_utc,
-                grafica.HorarioConfiavel(utc, piso),
-            )
 
+        def exigir_horario_vigente():
+            observado, minimo, maximo = observar_horario()
+            try:
+                for utc in (minimo, maximo):
+                    grafica._vigencia(
+                        registro.issued_at_utc, registro.expires_at_utc,
+                        grafica.HorarioConfiavel(utc, piso),
+                    )
+            except grafica.ContratoConfiancaGraficaError as erro:
+                raise b2.ImportacaoCheckpointError(str(erro)) from erro
+            return observado
+
+        utc_confirmado = max(piso, exigir_horario_vigente())
         confirmado = codec.codificar_checkpoint({
             "schema_version": 1, **asdict(identidade),
             "root_config_sha256": checkpoint.root_config_sha256,
             "hmac_key_id": checkpoint.hmac_key_id,
             "state": "confirmed", "pending": None,
-            "confirmed": b2._snapshot_documental(replace(candidato, last_confirmed_utc=max(piso, prova.utc))),
+            "confirmed": b2._snapshot_documental(replace(candidato, last_confirmed_utc=utc_confirmado)),
         }, provisionado)
 
         # O pending observado é a primeira fase. Comprova sua persistência antes de confirmar.
         b2.sincronizar_volume_windows(destino.parent)
         if ler(destino) != original:
             raise b2.ImportacaoCheckpointError("O pendente mudou após a barreira de volume.")
-        exigir_prova_atual()
+        exigir_horario_vigente()
         operacao = str(uuid4())
-        b2._publicar(destino, original, confirmado, provisionado, ler, exigir_prova_atual, "confirmed", operacao)
+        b2._publicar(destino, original, confirmado, provisionado, ler, exigir_horario_vigente, "confirmed", operacao)
         try:
-            exigir_prova_atual()
+            exigir_horario_vigente()
         except b2.ImportacaoCheckpointError as erro:
             raise b2.ImportacaoCheckpointError(f"Checkpoint confirmado publicado sem recibo. {erro}") from erro
         return ReciboRecuperacaoLocal(

@@ -31,12 +31,25 @@ pendente antes de publicar um confirmado que preserva os bytes assinados, a
 sequência, os emissores e as revogações. O piso UTC só pode avançar. A segunda
 fase reutiliza a publicação NTFS e a releitura autenticada do B2. Uma falha
 deixa o estado encontrado para inspeção. A existência de um confirmado após
-resultado incerto não gera recibo. Só a chamada que comprovou a publicação
-com prova UTC ainda vigente pode emitir um novo recibo.
+resultado incerto não gera recibo. A chamada precisa comprovar a publicação
+e revalidar a vigência após a releitura final para emitir um recibo.
 
-O serviço exige uma prova UTC atual e vinculada a um novo desafio e à
-finalidade local de recuperação. O HMAC autentica o documento e seu histórico.
-A inspeção do arquivo corrente e a prova temporal são condições adicionais.
+A recuperação local usa o UTC do Windows como referência offline. Cada
+leitura é cercada por amostras monotônicas e deve terminar em até um segundo,
+para evitar comparações com uma leitura interrompida ou muito espaçada. O
+avanço civil deve acompanhar o monotônico tanto desde o início quanto desde
+a amostra anterior. A folga de dois segundos absorve pequenas correções
+e diferenças de amostragem. Também é aplicada a cada borda da vigência
+como margem operacional, sem afirmar a exatidão do relógio.
+A vigência do registro, o piso autenticado e a tolerância de retrocesso do
+contrato gráfico continuam obrigatórios. A conferência é repetida antes
+da substituição e após a barreira e a releitura finais.
+
+A referência local não é uma `ProvaHorarioConfiavel` e não atende à
+importação ordinária B2. Se o host fornecer um provedor de maior garantia,
+o B3 exige prova vinculada a desafio e finalidade próprios. Se essa prova
+falhar, a chamada é recusada sem recorrer ao relógio local.
+O relógio do Windows não comprova alterações feitas antes da operação.
 Uma restauração integral de um estado antigo válido e ainda vigente,
 realizada fora do controle do PDV, pode passar nessas verificações. A
 detecção dessa restauração está fora da garantia desta versão. Uma cópia
@@ -46,15 +59,13 @@ inspeção é recusada pela conferência de bytes e identidade física.
 
 Nesta fase, a recuperação local dispensa autoridade e registro remotos.
 O verificador externo permanece isolado e o protocolo abaixo serve de
-referência para uma arquitetura futura. A origem operacional da prova
-UTC e o provisionamento confiável ainda precisam estar disponíveis ao
-host. Sem essas entradas, a operação fica bloqueada. A integração com a
-entrada do host e as operações comerciais fica fora deste recorte.
+referência para uma arquitetura futura. O modelo offline confia no UTC da
+sessão Windows dentro dos limites acima. O provisionamento confiável do
+checkpoint e a entrada do host ainda precisam de integração. O caixa
+continua fora desse fluxo.
 
 ### Pendências antes da integração
 
-- Disponibilizar um provedor UTC operacional e definir seu modelo de confiança
-  offline, com fonte provisionada e evidência temporal verificável.
 - Exigir confirmação explícita da operação na futura entrada do host, vinculada
   ao checkpoint e ao candidato inspecionados.
 - Antes do merge, executar o fluxo local com barreiras reais de volume NTFS

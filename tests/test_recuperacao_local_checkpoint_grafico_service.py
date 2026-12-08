@@ -1,8 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+import json
 import os
 from threading import Event, Lock
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +14,7 @@ from services import importacao_checkpoint_grafico_service as b2
 from services import recuperacao_local_checkpoint_grafico_service as local
 from services.instancia_unica_service import InstanciaJaExecutandoError
 from tests.test_checkpoint_confianca_grafica_service import documentos as fixture_documentos
+from tests.test_checkpoint_confianca_grafica_service import snapshot
 from tests.test_confianca_grafica_service import vetor as fixture_vetor
 from tests.test_coordenador_atualizacao_service import BackendMutexMemoria, _acl_valida
 from tests.test_importacao_checkpoint_grafico_service import estado_checkpoint, importar
@@ -118,10 +121,16 @@ def test_recusa_sem_alterar_checkpoint(pendencia, monkeypatch, caso):
     assert destino.read_bytes() == anterior and pendencia.eventos == []
 
 
-@pytest.mark.parametrize("caso", ["sem_provedor", "prova_de_importacao", "prazo", "registro_expirado", "retrocesso"])
+@pytest.mark.parametrize("caso", ["provedor_indisponivel", "prova_de_importacao", "prazo", "registro_expirado", "retrocesso"])
 def test_prova_invalida_mantem_pendencia(pendencia, caso):
     observacao = _inspecionar(pendencia)
     anterior = pendencia.destino.read_bytes()
+    if caso == "provedor_indisponivel":
+        pendencia.horario.responder = lambda prova: None
+        with pytest.raises(b2.ImportacaoCheckpointError, match="Prova UTC indisponível"):
+            _recuperar(pendencia, observacao)
+        assert pendencia.destino.read_bytes() == anterior and pendencia.eventos == []
+        return
     if caso == "prova_de_importacao":
         pendencia.horario.responder = lambda prova: replace(prova, finalidade=b2.FINALIDADE_IMPORTACAO)
     elif caso == "prazo":
@@ -131,7 +140,7 @@ def test_prova_invalida_mantem_pendencia(pendencia, caso):
     elif caso == "retrocesso":
         pendencia.horario.utc -= timedelta(seconds=121)
     with pytest.raises((b2.ImportacaoCheckpointError, grafica.ContratoConfiancaGraficaError)):
-        _recuperar(pendencia, observacao, usar_prova=caso != "sem_provedor")
+        _recuperar(pendencia, observacao)
     assert pendencia.destino.read_bytes() == anterior and pendencia.eventos == []
 
 
@@ -198,3 +207,113 @@ def test_duas_recuperacoes_disputam_mutex_de_manutencao(pendencia, monkeypatch):
             liberar.set()
         assert primeira.result(timeout=10).sequence == 6
     assert _inspecionar(pendencia).documento.estado is codec.EstadoCheckpoint.CONFIRMADO
+
+
+@pytest.fixture
+def relogio_local(pendencia, monkeypatch):
+    relogio = SimpleNamespace(utc=pendencia.horario.utc, ns=0)
+
+    def avancar(monotono, civil=None):
+        relogio.ns += monotono * 1_000_000_000
+        relogio.utc += timedelta(seconds=monotono if civil is None else civil)
+
+    relogio.avancar = avancar
+    monkeypatch.setattr(local, "_utc_windows", lambda: relogio.utc)
+    monkeypatch.setattr(local, "monotonic_ns", lambda: relogio.ns)
+    return relogio
+
+
+def test_recupera_offline_e_preserva_historico(pendencia, relogio_local, monkeypatch):
+    observacao = _inspecionar(pendencia)
+    candidato = codec.inspecionar_checkpoint(
+        pendencia.destino.read_bytes(), pendencia.provisionado,
+    ).checkpoint.pendente.candidate
+    barreira = b2.sincronizar_volume_windows
+
+    def sincronizar(diretorio):
+        barreira(diretorio)
+        relogio_local.avancar(1, 2)
+
+    monkeypatch.setattr(b2, "sincronizar_volume_windows", sincronizar)
+    recibo = _recuperar(pendencia, observacao, usar_prova=False)
+    confirmado = codec.inspecionar_checkpoint(
+        pendencia.destino.read_bytes(), pendencia.provisionado,
+    ).checkpoint.confirmado
+    assert recibo.sequence == candidato.historico.registro.sequence
+    assert confirmado.historico == candidato.historico
+    assert confirmado.registro_bytes == candidato.registro_bytes
+    assert confirmado.envelope_bytes == candidato.envelope_bytes
+    assert confirmado.historico.registro.revoked_key_ids == ("nova", "revogada")
+    assert confirmado.historico.identidades_emissoras
+
+
+@pytest.mark.parametrize(("situacao", "motivo"), [
+    ("expirado", "expirado"), ("retrocesso", "Retrocesso"),
+    ("ainda_nao_vigente", "futuro"),
+])
+def test_horario_offline_invalido_preserva_pendencia(pendencia, vetor, relogio_local, situacao, motivo):
+    if situacao == "expirado":
+        relogio_local.avancar(15 * 86400)
+    elif situacao == "retrocesso":
+        relogio_local.avancar(0, -121)
+    else:
+        payload = json.loads(pendencia.destino.read_bytes())["payload"]
+        emissao = relogio_local.utc + timedelta(seconds=90)
+        anterior = payload["pending"]["candidate"]
+        candidato = snapshot(
+            vetor, sequence=6, issuers=[], revoked_key_ids=["nova", "revogada"],
+            issued_at_utc=emissao.isoformat(),
+        )
+        candidato["issuer_identities"] = anterior["issuer_identities"]
+        payload["pending"]["candidate"] = candidato
+        pendencia.destino.write_bytes(codec.codificar_checkpoint(payload, pendencia.provisionado))
+        relogio_local.avancar(0, -31)
+    anterior = pendencia.destino.read_bytes()
+    with pytest.raises(b2.ImportacaoCheckpointError, match=motivo):
+        _recuperar(pendencia, _inspecionar(pendencia), usar_prova=False)
+    assert pendencia.destino.read_bytes() == anterior and pendencia.eventos == []
+
+
+@pytest.mark.parametrize("fronteira", ["pending", "confirmed"])
+@pytest.mark.parametrize(("falha", "motivo"), [
+    ("salto", "avanço monotônico"), ("recuo", "avanço monotônico"), ("expiracao", "expirado"),
+])
+def test_revalida_horario_local_nas_duas_fronteiras(
+    pendencia, relogio_local, monkeypatch, fronteira, falha, motivo,
+):
+    anterior = pendencia.destino.read_bytes()
+    observacao = _inspecionar(pendencia)
+    if falha == "expiracao":
+        candidato = codec.inspecionar_checkpoint(anterior, pendencia.provisionado).checkpoint.pendente.candidate
+        relogio_local.utc = candidato.historico.registro.expires_at_utc - timedelta(seconds=5)
+    barreira = b2.sincronizar_volume_windows
+
+    def sincronizar(diretorio):
+        barreira(diretorio)
+        if estado_checkpoint(pendencia.destino) == fronteira:
+            if falha == "expiracao":
+                relogio_local.avancar(5)
+            elif falha == "salto":
+                relogio_local.avancar(1, 30)
+            else:
+                relogio_local.avancar(1, -30)
+
+    monkeypatch.setattr(b2, "sincronizar_volume_windows", sincronizar)
+    prefixo = "publicado sem recibo.*" if fronteira == "confirmed" else ""
+    with pytest.raises(b2.ImportacaoCheckpointError, match=prefixo + motivo):
+        _recuperar(pendencia, observacao, usar_prova=False)
+    if fronteira == "pending":
+        assert pendencia.destino.read_bytes() == anterior
+    else:
+        assert _inspecionar(pendencia).documento.estado is codec.EstadoCheckpoint.CONFIRMADO
+        with pytest.raises(b2.ImportacaoCheckpointError, match="Nenhum recibo"):
+            _recuperar(pendencia, observacao, usar_prova=False)
+
+
+def test_b2_recusa_referencia_local_no_lugar_da_prova(pendencia, vetor, relogio_local):
+    referencia = local._ReferenciaHorarioWindows()
+    pendencia.horario.responder = lambda prova: referencia
+    anterior = pendencia.destino.read_bytes()
+    with pytest.raises(b2.ImportacaoCheckpointError, match="Prova UTC indisponível ou desvinculada"):
+        importar(pendencia, vetor, sequence=7)
+    assert pendencia.destino.read_bytes() == anterior and pendencia.eventos == []
