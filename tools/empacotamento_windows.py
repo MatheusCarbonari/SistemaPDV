@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import argparse
-from importlib import import_module
-from importlib import metadata
-from pathlib import Path
 import re
 import shutil
 import sys
 import time
+from importlib import import_module, metadata
+from pathlib import Path
 from uuid import uuid4
 
 from services.version_service import validar_metadados_build
-
 
 DIRETORIOS_RUNTIME = (
     "database",
@@ -204,6 +202,7 @@ def listar_fontes_runtime(raiz_projeto: Path) -> tuple[Path, ...]:
         raiz / "main.py",
         raiz / "launcher.py",
         raiz / "maintenance_host.py",
+        raiz / "graphic_trust_launcher.py",
     ]
     for nome_diretorio in DIRETORIOS_RUNTIME:
         diretorio = raiz / nome_diretorio

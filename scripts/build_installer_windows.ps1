@@ -2,7 +2,10 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('\A[0-9a-f]{64}\z')]
-    [string]$HostIntegritySha256Aprovado
+    [string]$HostIntegritySha256Aprovado,
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('\A[0-9a-f]{64}\z')]
+    [string]$GraphicTrustIntegritySha256Aprovado
 )
 
 $ErrorActionPreference = "Stop"
@@ -62,7 +65,7 @@ try {
         --distribuicao $Distribuicao `
         --script $ScriptInno `
         --helper $Helper `
-        --host-pin $HostIntegritySha256Aprovado
+        --host-pin $HostIntegritySha256Aprovado --lancador-pin $GraphicTrustIntegritySha256Aprovado
     if ($LASTEXITCODE -ne 0) {
         throw "A distribuição T59 ou o contrato do instalador é inválido."
     }
@@ -97,6 +100,7 @@ try {
             ("-DPackageId=" + $PackageId),
             ("-DIntegritySha256=" + $IntegritySha256),
             ("-DHostIntegritySha256=" + $HostIntegritySha256Aprovado),
+            ("-DGraphicTrustIntegritySha256=" + $GraphicTrustIntegritySha256Aprovado),
             $ScriptInno
         )
         & $ISCC @Argumentos

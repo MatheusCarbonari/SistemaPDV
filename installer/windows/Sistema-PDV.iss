@@ -27,6 +27,10 @@
   #error "HostIntegritySha256 must come from the verified host build"
 #endif
 
+#ifndef GraphicTrustIntegritySha256
+  #error "GraphicTrustIntegritySha256 must come from the verified launcher build"
+#endif
+
 #define ProductId "62d747d5-49e6-47f8-9371-a8377c5857e2"
 
 #if AmbienteCodigo == "1"
@@ -88,6 +92,9 @@ Name: "desktopicon"; Description: "Criar atalho na área de trabalho"; GroupDesc
 [Files]
 Source: "provision_installation.ps1"; Flags: dontcopy noencryption
 Source: "provision_installation.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
+Source: "{#SourceDir}\Sistema-PDV-Graphic-Trust\Sistema-PDV-Graphic-Trust.exe"; DestDir: "{app}\installer"; Flags: ignoreversion
+Source: "{#SourceDir}\Sistema-PDV-Graphic-Trust\_graphic-trust-runtime\*"; DestDir: "{app}\installer\_graphic-trust-runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\Sistema-PDV-Graphic-Trust\graphic-trust-launcher-integrity.json"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "{#SourceDir}\Sistema-PDV-Launcher.exe"; DestDir: "{app}"; DestName: "Sistema-PDV.exe"; Flags: ignoreversion
 Source: "{#SourceDir}\Sistema-PDV\*"; DestDir: "{app}\versions\{#VersionId}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\Sistema-PDV-Maintenance\Sistema-PDV-Maintenance.exe"; DestDir: "{app}\maintenance"; Flags: ignoreversion
@@ -192,7 +199,8 @@ begin
     ' -BuildId ' + QuoteArgument('{#BuildId}') +
     ' -PackageId ' + QuoteArgument('{#PackageId}') +
     ' -IntegritySha256 ' + QuoteArgument('{#IntegritySha256}') +
-    ' -HostIntegritySha256 ' + QuoteArgument('{#HostIntegritySha256}');
+    ' -HostIntegritySha256 ' + QuoteArgument('{#HostIntegritySha256}') +
+    ' -GraphicTrustIntegritySha256 ' + QuoteArgument('{#GraphicTrustIntegritySha256}');
 end;
 
 function RunHelper(

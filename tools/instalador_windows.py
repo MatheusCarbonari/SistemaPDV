@@ -6,10 +6,17 @@ import argparse
 from pathlib import Path
 
 from services.contexto_instalacao_service import PRODUTO_ID
-from services.integridade_host_service import NOME_INVENTARIO_HOST, inventariar_host, validar_integridade_host
+from services.integridade_host_service import (
+    NOME_INVENTARIO_HOST,
+    NOME_INVENTARIO_LANCADOR_GRAFICO,
+    inventariar_host,
+    inventariar_lancador_grafico,
+    validar_integridade_host,
+    validar_integridade_lancador_grafico,
+)
 from services.layout_publicavel_service import (
-    IntegridadePayloadError,
     NOME_INTEGRIDADE_PAYLOAD,
+    IntegridadePayloadError,
     criar_documento_integridade,
     serializar_json_canonico,
     validar_integridade_payload,
@@ -19,7 +26,6 @@ from tools.empacotamento_windows import (
     validar_arvore_sem_dados,
 )
 
-
 AMBIENTES = ("Producao", "Homologacao")
 
 
@@ -28,6 +34,7 @@ def validar_fonte_instalador(
     script_inno: Path,
     helper: Path,
     host_pin_confiavel: str,
+    lancador_pin_confiavel: str,
 ) -> None:
     distribuicao = distribuicao.resolve(strict=True)
     validar_arvore_sem_dados(distribuicao)
@@ -54,6 +61,10 @@ def validar_fonte_instalador(
         )
     except (OSError, IntegridadePayloadError) as erro:
         raise EmpacotamentoInvalidoError("O inventário do host administrativo é inválido.") from erro
+    try:
+        validar_lancador_distribuido(distribuicao / "Sistema-PDV-Graphic-Trust", lancador_pin_confiavel)
+    except (OSError, IntegridadePayloadError) as erro:
+        raise EmpacotamentoInvalidoError("O inventário do lançador gráfico é inválido.") from erro
     try:
         validar_integridade_payload(
             payload,
@@ -88,6 +99,9 @@ def validar_fonte_instalador(
         "Sistema-PDV-Launcher.exe",
         "Sistema-PDV-Maintenance.exe",
         "HostIntegritySha256",
+        "GraphicTrustIntegritySha256",
+        "Sistema-PDV-Graphic-Trust.exe",
+        NOME_INVENTARIO_LANCADOR_GRAFICO,
         NOME_INVENTARIO_HOST,
     )
     exigidos_helper = (
@@ -102,6 +116,7 @@ def validar_fonte_instalador(
         "Operadores receberam controle administrativo",
         "Assert-PayloadIntegrity",
         "Assert-TrustedHost $InstallationId $HostIntegritySha256",
+        "Assert-InstalledGraphicLauncher $operatorsSid",
     )
     ausentes = [item for item in exigidos_inno if item not in texto_inno]
     ausentes += [item for item in exigidos_helper if item not in texto_helper]
@@ -196,6 +211,18 @@ def gerar_integridade_host(distribuicao: Path) -> Path:
     return destino
 
 
+def gerar_integridade_lancador(raiz: Path) -> Path:
+    dados = serializar_json_canonico(inventariar_lancador_grafico(raiz)) + b"\n"
+    destino = raiz / NOME_INVENTARIO_LANCADOR_GRAFICO
+    with destino.open("xb") as arquivo:
+        arquivo.write(dados)
+    return destino
+
+
+def validar_lancador_distribuido(raiz: Path, pin: str) -> None:
+    validar_integridade_lancador_grafico(raiz, raiz / NOME_INVENTARIO_LANCADOR_GRAFICO, pin)
+
+
 def _criar_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     comandos = parser.add_subparsers(dest="comando", required=True)
@@ -204,6 +231,12 @@ def _criar_parser() -> argparse.ArgumentParser:
     fonte.add_argument("--script", type=Path, required=True)
     fonte.add_argument("--helper", type=Path, required=True)
     fonte.add_argument("--host-pin", required=True)
+    fonte.add_argument("--lancador-pin", required=True)
+    lancador = comandos.add_parser("gerar-integridade-lancador")
+    lancador.add_argument("--diretorio", type=Path, required=True)
+    validar_lancador = comandos.add_parser("validar-lancador")
+    validar_lancador.add_argument("--diretorio", type=Path, required=True)
+    validar_lancador.add_argument("--pin", required=True)
     integridade = comandos.add_parser("gerar-integridade")
     integridade.add_argument("--distribuicao", type=Path, required=True)
     integridade.add_argument("--versao", required=True)
@@ -224,7 +257,12 @@ def main() -> int:
             argumentos.script,
             argumentos.helper,
             argumentos.host_pin,
+            argumentos.lancador_pin,
         )
+    elif argumentos.comando == "gerar-integridade-lancador":
+        gerar_integridade_lancador(argumentos.diretorio)
+    elif argumentos.comando == "validar-lancador":
+        validar_lancador_distribuido(argumentos.diretorio, argumentos.pin)
     elif argumentos.comando == "gerar-integridade":
         gerar_integridade_payload(
             argumentos.distribuicao,

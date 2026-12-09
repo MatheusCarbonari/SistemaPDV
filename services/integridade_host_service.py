@@ -4,7 +4,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from services.contexto_instalacao_service import PRODUTO_ID
+from services.contexto_instalacao_service import NOME_LANCADOR_GRAFICO, PRODUTO_ID
 from services.layout_publicavel_service import (
     MAXIMO_ARQUIVOS_PAYLOAD,
     TAMANHO_MAXIMO_INTEGRIDADE,
@@ -81,3 +81,42 @@ def validar_integridade_host_instalado(raiz: Path, sha256_confiavel: str) -> Non
     arquivos.append({"path": executavel.name, "size": fisico.st_size, "sha256": _calcular_sha256(executavel)})
     arquivos.sort(key=lambda item: item["path"].casefold())
     _comparar_inventario(dados, _documento_host(runtime, arquivos))
+
+NOME_RUNTIME_LANCADOR_GRAFICO = "_graphic-trust-runtime"
+NOME_INVENTARIO_LANCADOR_GRAFICO = "graphic-trust-launcher-integrity.json"
+
+
+def inventariar_lancador_grafico(raiz: Path) -> dict:
+    return _inventariar_lancador_grafico(raiz, instalado=False, com_manifesto=False)
+
+
+def _inventariar_lancador_grafico(raiz: Path, *, instalado: bool, com_manifesto: bool) -> dict:
+    _exigir_entrada_regular(raiz, diretorio=True)
+    exe = raiz / NOME_LANCADOR_GRAFICO
+    runtime = raiz / NOME_RUNTIME_LANCADOR_GRAFICO
+    nomes = {exe.name, runtime.name}
+    if com_manifesto:
+        nomes.add(NOME_INVENTARIO_LANCADOR_GRAFICO)
+        _exigir_entrada_regular(raiz / NOME_INVENTARIO_LANCADOR_GRAFICO, diretorio=False)
+    if instalado:
+        nomes.add("provision_installation.ps1")
+        _exigir_entrada_regular(raiz / "provision_installation.ps1", diretorio=False)
+    if {item.name for item in raiz.iterdir()} != nomes:
+        raise IntegridadePayloadError("A árvore do lançador gráfico contém entrada inesperada.")
+    modo = _exigir_entrada_regular(exe, diretorio=False)
+    arquivos = [
+        {"path": runtime.name + "/" + item["path"], "size": item["size"], "sha256": item["sha256"]}
+        for item in _inventariar_payload(runtime)
+    ]
+    arquivos.append({"path": exe.name, "size": modo.st_size, "sha256": _calcular_sha256(exe)})
+    arquivos.sort(key=lambda item: item["path"].casefold())
+    return _documento_host(runtime, arquivos)
+
+
+def validar_integridade_lancador_grafico(
+    raiz: Path, inventario: Path, pin: str, *, instalado: bool = False,
+) -> None:
+    _comparar_inventario(
+        _inventario_autenticado(inventario, pin),
+        _inventariar_lancador_grafico(raiz, instalado=instalado, com_manifesto=True),
+    )

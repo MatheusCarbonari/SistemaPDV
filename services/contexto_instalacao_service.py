@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import ctypes
+import json
+import os
+import sys
 from ctypes import wintypes
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
-import json
-import os
 from pathlib import Path
-import sys
 from typing import Protocol
 from uuid import UUID
-
 
 PRODUTO_ID = "62d747d5-49e6-47f8-9371-a8377c5857e2"
 AMBIENTE_PRODUCAO_ID = "58450fc4-001f-4ce0-b8d2-26c86f436322"
@@ -22,6 +21,7 @@ GRUPO_OPERADORES = "Sistema-PDV-Operadores"
 CONTRATO_IDENTIDADE_VERSAO = 1
 CONTRATO_MANUTENCAO_VERSAO = 1
 STATUS_MANUTENCAO_LIVRE = "IDLE"
+NOME_LANCADOR_GRAFICO = "Sistema-PDV-Graphic-Trust.exe"
 CHAVE_REGISTRO_INSTALACOES = r"SOFTWARE\Sistema-PDV\Installations"
 NOME_ARQUIVO_BANCO = "sistema_acougue.db"
 NOME_ARQUIVO_IDENTIDADE = "installation.json"
@@ -580,7 +580,10 @@ def _registro_corresponde_processo(
 
 
 def _e_host_administrativo(executavel: Path, raiz: Path) -> bool:
-    return executavel == raiz / "maintenance" / "Sistema-PDV-Maintenance.exe"
+    return executavel in (
+        raiz / "maintenance" / "Sistema-PDV-Maintenance.exe",
+        raiz / "installer" / NOME_LANCADOR_GRAFICO,
+    )
 
 
 def _esta_sob_raiz(caminho: Path, raiz: Path) -> bool:

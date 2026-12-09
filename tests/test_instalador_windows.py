@@ -1,10 +1,10 @@
-from pathlib import Path
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -20,11 +20,11 @@ from services.layout_publicavel_service import (
 from tools.empacotamento_windows import EmpacotamentoInvalidoError
 from tools.instalador_windows import (
     gerar_integridade_host,
+    gerar_integridade_lancador,
     gerar_integridade_payload,
     validar_fonte_instalador,
     validar_saida_instalador,
 )
-
 
 RAIZ_PROJETO = Path(__file__).resolve().parent.parent
 SCRIPT_INNO = RAIZ_PROJETO / "installer" / "windows" / "Sistema-PDV.iss"
@@ -44,6 +44,12 @@ def _criar_distribuicao_t59(raiz: Path) -> Path:
     (host / "Sistema-PDV-Maintenance.exe").write_bytes(b"maintenance")
     (host / "_internal" / "python314.dll").write_bytes(b"runtime")
     gerar_integridade_host(raiz)
+    grafico = raiz / "Sistema-PDV-Graphic-Trust"
+    runtime_grafico = grafico / "_graphic-trust-runtime"
+    runtime_grafico.mkdir(parents=True)
+    (grafico / "Sistema-PDV-Graphic-Trust.exe").write_bytes(b"lancador grafico de teste")
+    (runtime_grafico / "python314.dll").write_bytes(b"runtime grafico")
+    gerar_integridade_lancador(grafico)
     gerar_integridade_payload(
         raiz,
         versao_aplicativo="0.1.0",
@@ -55,11 +61,23 @@ def _criar_distribuicao_t59(raiz: Path) -> Path:
 def test_fonte_do_instalador_aceita_distribuicao_t59_sem_dados(tmp_path) -> None:
     distribuicao = _criar_distribuicao_t59(tmp_path)
 
-    validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, _pin_host(distribuicao))
+    validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, _pin_host(distribuicao), _pin_lancador(distribuicao))
 
 
 def _pin_host(distribuicao):
     return hashlib.sha256((distribuicao / "maintenance-host-integrity.json").read_bytes()).hexdigest()
+
+
+def _pin_lancador(distribuicao):
+    manifesto = distribuicao / "Sistema-PDV-Graphic-Trust" / "graphic-trust-launcher-integrity.json"
+    return hashlib.sha256(manifesto.read_bytes()).hexdigest()
+
+
+def test_fonte_recusa_lancador_grafico_adulterado(tmp_path):
+    distribuicao = _criar_distribuicao_t59(tmp_path)
+    (distribuicao / "Sistema-PDV-Graphic-Trust/_graphic-trust-runtime/python314.dll").write_bytes(b"alterada")
+    with pytest.raises(EmpacotamentoInvalidoError, match="lançador gráfico"):
+        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, _pin_host(distribuicao), _pin_lancador(distribuicao))
 
 
 def test_fonte_recusa_host_e_inventario_recriados_com_pin_anterior(tmp_path):
@@ -69,7 +87,7 @@ def test_fonte_recusa_host_e_inventario_recriados_com_pin_anterior(tmp_path):
     (distribuicao / "maintenance-host-integrity.json").unlink()
     gerar_integridade_host(distribuicao)
     with pytest.raises(EmpacotamentoInvalidoError, match="host administrativo"):
-        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, pin)
+        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, pin, _pin_lancador(distribuicao))
 
 
 def test_fonte_do_instalador_recusa_payload_alterado_apos_inventario(tmp_path) -> None:
@@ -77,7 +95,7 @@ def test_fonte_do_instalador_recusa_payload_alterado_apos_inventario(tmp_path) -
     (distribuicao / "Sistema-PDV" / "Sistema-PDV.exe").write_bytes(b"alterado")
 
     with pytest.raises(EmpacotamentoInvalidoError, match="inventário protegido"):
-        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, _pin_host(distribuicao))
+        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, _pin_host(distribuicao), _pin_lancador(distribuicao))
 
 
 def test_fonte_do_instalador_recusa_identificador_divergente_do_inventario(tmp_path):
@@ -88,7 +106,7 @@ def test_fonte_do_instalador_recusa_identificador_divergente_do_inventario(tmp_p
     inventario.write_bytes(serializar_json_canonico(documento) + b"\n")
 
     with pytest.raises(EmpacotamentoInvalidoError, match="inventário protegido"):
-        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, _pin_host(distribuicao))
+        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, _pin_host(distribuicao), _pin_lancador(distribuicao))
 
 
 @pytest.mark.parametrize(
@@ -111,7 +129,7 @@ def test_fonte_do_instalador_recusa_dados_operacionais(
     proibido.write_bytes(b"nao incluir")
 
     with pytest.raises(EmpacotamentoInvalidoError):
-        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, _pin_host(distribuicao))
+        validar_fonte_instalador(distribuicao, SCRIPT_INNO, HELPER, _pin_host(distribuicao), _pin_lancador(distribuicao))
 
 
 def test_script_inno_define_instalacoes_isoladas_e_sem_atualizacao() -> None:
@@ -228,7 +246,7 @@ def test_auditoria_recusa_helper_sem_protecao_dos_manifestos(tmp_path) -> None:
     )
 
     with pytest.raises(EmpacotamentoInvalidoError, match="incompleto"):
-        validar_fonte_instalador(distribuicao, SCRIPT_INNO, helper_incompleto, _pin_host(distribuicao))
+        validar_fonte_instalador(distribuicao, SCRIPT_INNO, helper_incompleto, _pin_host(distribuicao), _pin_lancador(distribuicao))
 
 
 def test_auditoria_recusa_helper_sem_rejeicao_de_escrita_inesperada(
@@ -245,7 +263,7 @@ def test_auditoria_recusa_helper_sem_rejeicao_de_escrita_inesperada(
     )
 
     with pytest.raises(EmpacotamentoInvalidoError, match="incompleto"):
-        validar_fonte_instalador(distribuicao, SCRIPT_INNO, helper_inseguro, _pin_host(distribuicao))
+        validar_fonte_instalador(distribuicao, SCRIPT_INNO, helper_inseguro, _pin_host(distribuicao), _pin_lancador(distribuicao))
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="contrato Windows")
@@ -386,6 +404,7 @@ def test_script_inno_compila_para_os_dois_ambientes(tmp_path) -> None:
                 f"-DOutputDir={saida}",
                 "-DAppVersion=0.1.0",
                 "-DHostIntegritySha256=" + _pin_host(distribuicao),
+                "-DGraphicTrustIntegritySha256=" + _pin_lancador(distribuicao),
                 str(SCRIPT_INNO),
             ],
             check=False,

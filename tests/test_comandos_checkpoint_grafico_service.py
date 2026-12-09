@@ -13,6 +13,7 @@ from services import checkpoint_confianca_grafica_service as codec
 from services import comandos_checkpoint_grafico_service as comandos
 from services import importacao_checkpoint_grafico_service as b2
 from services.instancia_unica_service import InstanciaJaExecutandoError
+from services.layout_publicavel_service import IntegridadePayloadError
 from services.provisionamento_checkpoint_grafico_service import (
     ProvisionamentoCheckpointError,
 )
@@ -28,6 +29,7 @@ from tests.test_recuperacao_local_checkpoint_grafico_service import (
 from tests.test_recuperacao_local_checkpoint_grafico_service import (
     relogio_local as fixture_relogio,
 )
+from tools.instalador_windows import gerar_integridade_lancador
 
 documentos = fixture_documentos
 vetor = fixture_vetor
@@ -212,13 +214,20 @@ def test_falha_na_publicacao_orienta_inspecao_e_nao_reconstroi_recibo(
         assert "operacao_recuperacao" not in output.out
 
 
-@pytest.mark.parametrize("caso", ["valido", "caminho", "nascimento", "token", "digest", "encerrado"])
+@pytest.mark.parametrize("caso", ["valido", "caminho", "nascimento", "token", "digest", "runtime", "encerrado"])
 def test_guarda_de_lancamento_exige_processo_pai_aprovado(pendencia, monkeypatch, caso):
     contexto = pendencia.contexto
-    caminho = contexto.raiz_instalacao / "installer" / comandos._NOME_LANCADOR
+    caminho = contexto.raiz_instalacao / "installer" / comandos.NOME_LANCADOR_GRAFICO
     caminho.parent.mkdir(exist_ok=True)
     caminho.write_bytes(b"artefato inerte exclusivamente de teste")
-    digest = sha256(caminho.read_bytes()).hexdigest()
+    runtime = caminho.parent / comandos.NOME_RUNTIME_LANCADOR_GRAFICO
+    runtime.mkdir()
+    (runtime / "runtime.dll").write_bytes(b"runtime inerte")
+    inventario = gerar_integridade_lancador(caminho.parent)
+    digest = sha256(inventario.read_bytes()).hexdigest()
+    (caminho.parent / "provision_installation.ps1").touch()
+    if caso == "runtime":
+        (runtime / "runtime.dll").write_bytes(b"runtime adulterado")
     monkeypatch.setattr(comandos, "_LANCADORES_APROVADOS", {
         contexto.ambiente_id: "0" * 64 if caso == "digest" else digest,
     })
@@ -235,5 +244,5 @@ def test_guarda_de_lancamento_exige_processo_pai_aprovado(pendencia, monkeypatch
     if caso == "valido":
         comandos._exigir_lancamento_confiavel(contexto)
     else:
-        with pytest.raises(comandos._EntradaCheckpointError):
+        with pytest.raises((comandos._EntradaCheckpointError, IntegridadePayloadError)):
             comandos._exigir_lancamento_confiavel(contexto)

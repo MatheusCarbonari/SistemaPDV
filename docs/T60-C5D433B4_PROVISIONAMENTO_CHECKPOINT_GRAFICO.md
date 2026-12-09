@@ -73,11 +73,54 @@ confirmado pode ser consultado e não origina recibo histórico.
 
 A verificação do pin pelo próprio host ocorre após seu lançamento. Para o
 B4.2, o processo pai deve ser o executável dedicado
-`installer/Sistema-PDV-Graphic-Trust.exe`, com caminho protegido, digest
-aprovado para o ambiente, token elevado da mesma identidade e processo ainda
+`installer/Sistema-PDV-Graphic-Trust.exe`, com caminho protegido, inventário
+autenticado por digest aprovado para o ambiente, token elevado da mesma identidade e processo ainda
 ativo. O lançador, quando publicado, deverá verificar independentemente o
 pin HKLM64 e o inventário do host antes de iniciar o processo e manter seu
 console interativo. A lista de digests aprovados está vazia. Iniciar
 diretamente o host, inclusive de um console elevado, não supre essa cadeia.
 A retomada operacional depende tanto das políticas raiz quanto da aprovação
 do lançador e da homologação em Windows/NTFS com o novo inventário do host.
+
+## B4.3 — Lançador e ordem de aprovação
+
+O lançador dedicado é um executável de console Python/PyInstaller em modo
+`onedir`. Ele reaproveita a resolução de identidade, o pin HKLM64 e a
+verificação integral do host, que executa em processo separado antes de
+carregar o host. O Setup instala o executável, seu runtime separado
+`_graphic-trust-runtime` e seu inventário no diretório protegido `installer`.
+
+O lançador fixa o executável, o inventário e cada arquivo de `_internal`
+com handles Win32 que recusam escrita e exclusão. Os handles dos diretórios
+recusam exclusão. A DACL limita a criação de novos nomes, e a árvore física
+é revalidada antes da criação do processo e novamente enquanto o filho
+está suspenso. Os handles permanecem abertos até o filho sair. O Job Object
+vincula o filho na criação e encerra sua árvore de processos se o lançador
+terminar inesperadamente. O filho usa o mesmo console e recebe apenas o
+comando gráfico escolhido. O ambiente do filho exclui variáveis herdadas
+do interpretador e do empacotador.
+
+A ordem de build e aprovação é independente do conteúdo do host:
+
+1. Compile o lançador e gere seu manifesto canônico
+   `graphic-trust-launcher-integrity.json`. Preserve os bytes de toda a
+   pasta `Sistema-PDV-Graphic-Trust`. A análise do lançador deve excluir o
+   módulo `comandos_checkpoint_grafico_service.py` que contém as aprovações
+   do host.
+2. Após revisão, aprove o SHA-256 desse inventário por ambiente. Somente em
+   uma revisão posterior de habilitação, incorpore esse pin em
+   `_LANCADORES_APROVADOS`. Reutilize o artefato aprovado em
+   `build_windows.ps1` com `-DistribuicaoLancadorGrafico` e
+   `-LancadorGraficoSha256Aprovado`. O script autentica a origem e a cópia.
+3. Gere e aprove o pin do novo inventário do host. O instalador exige ambos
+   os pins, verifica as fontes e confere o lançador copiado na finalização.
+   O pin do host continua sendo publicado no HKLM64 pelo Setup. A aprovação
+   do instalador e do lançador continua sujeita à política de distribuição.
+
+A lista de lançadores aprovados e o catálogo de políticas raiz permanecem
+vazios. A fixação cobre os objetos existentes e a DACL protege os diretórios
+contra alterações por identidades sem autorização. O modelo continua
+dependente da integridade da administração local do Windows e não detecta
+restauração integral de estado antigo. O uso operacional depende de aprovação
+das políticas, dos artefatos e dos ensaios com Setup, host instalado e console
+Windows real.

@@ -1,5 +1,5 @@
-import json
 import hashlib
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -104,9 +104,12 @@ def _gravar_estado_livre(contexto) -> None:
     )
 
 
-def test_host_estavel_resolve_identidade_sem_seletor_operacional(tmp_path):
+@pytest.mark.parametrize("caminho", [
+    "maintenance/Sistema-PDV-Maintenance.exe", "installer/Sistema-PDV-Graphic-Trust.exe",
+])
+def test_host_estavel_resolve_identidade_sem_seletor_operacional(tmp_path, caminho):
     registro, launcher, program_data = _criar_instalacao(tmp_path, AmbienteInstalacao.HOMOLOGACAO)
-    host = Path(registro.raiz_instalacao) / "maintenance" / "Sistema-PDV-Maintenance.exe"
+    host = Path(registro.raiz_instalacao) / caminho
     host.parent.mkdir()
     host.write_bytes(b"host de teste")
     contexto = _resolver_comercial(registro, host, program_data)

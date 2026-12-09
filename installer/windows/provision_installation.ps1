@@ -27,6 +27,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$IntegritySha256,
     [string]$HostIntegritySha256,
+    [string]$GraphicTrustIntegritySha256,
     [string]$InstallationId,
     [string]$InstallationIdFile,
     [switch]$MutexOwnedByInstaller
@@ -744,11 +745,15 @@ function Get-TrustedHostPin([string]$installation) {
     finally { $hklm.Dispose() }
 }
 
-function Assert-HostInventory([string]$maintenance, [string]$pin) {
-    $exe = "Sistema-PDV-Maintenance.exe"
-    $manifest = "maintenance-host-integrity.json"
+function Assert-HostInventory(
+    [string]$maintenance, [string]$pin,
+    [string]$exe = "Sistema-PDV-Maintenance.exe",
+    [string]$manifest = "maintenance-host-integrity.json",
+    [string]$runtime = "_internal",
+    [string]$lateral = "integrity"
+) {
     $null = Assert-RegularEntry $maintenance $true
-    $null = Assert-RegularEntry (Join-Path $maintenance "_internal") $true
+    $null = Assert-RegularEntry (Join-Path $maintenance $runtime) $true
     $document = Read-AuthenticatedInventory (Join-Path $maintenance $manifest) $pin
     if (
         (Compare-Object @($document.PSObject.Properties.Name | Sort-Object) @("contract_version", "files", "product_id")) -or
@@ -758,11 +763,11 @@ function Assert-HostInventory([string]$maintenance, [string]$pin) {
         throw "O inventário autenticado do host possui contrato incompatível."
     }
     foreach ($file in $document.files) {
-        if ($file.path -cne $exe -and $file.path -cnotmatch '\A_internal/.+\z') {
+        if ($file.path -cne $exe -and $file.path -cnotmatch ('\A' + [regex]::Escape($runtime) + '/.+\z')) {
             throw "O inventário do host inclui entrada fora do runtime estável."
         }
     }
-    Assert-InventoryTree $maintenance $document.files $exe @($manifest, "integrity")
+    Assert-InventoryTree $maintenance $document.files $exe @($manifest, $lateral)
 }
 
 function Assert-TrustedHost([string]$installation, [string]$setupPin = "") {
@@ -775,6 +780,22 @@ function Assert-TrustedHost([string]$installation, [string]$setupPin = "") {
         Assert-ProtectedAcl (Get-Acl -LiteralPath $path) "FileSystemRights" 0x500D0156
     }
     foreach ($entry in Get-VerifiedTree (Join-Path $maintenance "_internal")) {
+        Assert-ProtectedAcl (Get-Acl -LiteralPath $entry.FullName) "FileSystemRights" 0x500D0156
+    }
+}
+
+function Assert-InstalledGraphicLauncher($operatorsSid) {
+    $installer = Join-Path $InstallRoot "installer"
+    $runtime = Join-Path $installer "_graphic-trust-runtime"
+    foreach ($folder in @($installer, $runtime)) {
+        $null = Assert-RegularEntry $folder $true
+        Set-DirectoryContract $folder $operatorsSid "ReadAndExecute"
+        Assert-DirectoryContract $folder $operatorsSid "ReadAndExecute" $false
+    }
+    Assert-HostInventory $installer $GraphicTrustIntegritySha256 "Sistema-PDV-Graphic-Trust.exe" (
+        "graphic-trust-launcher-integrity.json"
+    ) "_graphic-trust-runtime" "provision_installation.ps1"
+    foreach ($entry in Get-VerifiedTree $installer) {
         Assert-ProtectedAcl (Get-Acl -LiteralPath $entry.FullName) "FileSystemRights" 0x500D0156
     }
 }
@@ -1136,6 +1157,7 @@ function Prepare-NewInstallationFinalization {
     Assert-RegistryIdentity $InstallationId
     if (-not $HostIntegritySha256) { throw "O pin de integridade do Setup está ausente." }
     Assert-TrustedHost $InstallationId $HostIntegritySha256
+    Assert-InstalledGraphicLauncher $operatorsSid
     Assert-DirectoryContract $InstallRoot $operatorsSid "ReadAndExecute" $false
     Assert-DirectoryContract (
         Join-Path $InstallRoot "versions"

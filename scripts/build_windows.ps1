@@ -5,6 +5,9 @@ param(
     [string]$ConfiguracaoManifesto,
     [string]$ChavePrivadaManifesto,
     [string]$ChaveIdManifesto,
+    [string]$DistribuicaoLancadorGrafico,
+    [ValidatePattern('\A[0-9a-f]{64}\z')]
+    [string]$LancadorGraficoSha256Aprovado,
     [switch]$PularSmokeTest
 )
 
@@ -102,6 +105,27 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $env:SISTEMA_PDV_BUILD_STAGE = $DiretorioStage
+$LancadorGrafico = Join-Path $DiretorioDistTemporario "Sistema-PDV-Graphic-Trust"
+if ([bool]$DistribuicaoLancadorGrafico -ne [bool]$LancadorGraficoSha256Aprovado) {
+    throw "Informe o artefato do lançador e o respectivo pin aprovado juntos."
+}
+if ($DistribuicaoLancadorGrafico) {
+    & $PythonExecutavel -m tools.instalador_windows validar-lancador --diretorio $DistribuicaoLancadorGrafico --pin $LancadorGraficoSha256Aprovado
+    if ($LASTEXITCODE -ne 0) { throw "O lançador gráfico fornecido não corresponde ao pin." }
+    New-Item -ItemType Directory -Path $DiretorioDistTemporario -Force | Out-Null
+    Copy-Item -LiteralPath $DistribuicaoLancadorGrafico -Destination $LancadorGrafico -Recurse
+    & $PythonExecutavel -m tools.instalador_windows validar-lancador --diretorio $LancadorGrafico --pin $LancadorGraficoSha256Aprovado
+    if ($LASTEXITCODE -ne 0) { throw "A cópia do lançador gráfico diverge do artefato aprovado." }
+} else {
+    $SpecGrafico = Join-Path $RaizProjeto "packaging\windows\Sistema-PDV-Graphic-Trust.spec"
+    & $PythonExecutavel -m PyInstaller --noconfirm --clean --distpath $DiretorioDistTemporario --workpath $DiretorioWork $SpecGrafico
+    if ($LASTEXITCODE -ne 0) { throw "O PyInstaller não concluiu o lançador gráfico." }
+    & $PythonExecutavel -m tools.instalador_windows gerar-integridade-lancador --diretorio $LancadorGrafico
+    if ($LASTEXITCODE -ne 0) { throw "O inventário do lançador gráfico não pôde ser gerado." }
+}
+$PinLancadorGrafico = (Get-FileHash -LiteralPath (Join-Path $LancadorGrafico "graphic-trust-launcher-integrity.json")).Hash.ToLowerInvariant()
+Write-Output "SHA-256 do inventário do lançador gráfico no build: $PinLancadorGrafico"
+
 & $PythonExecutavel -m PyInstaller `
     --noconfirm `
     --clean `

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import sys
 
 from services import coordenador_atualizacao_service as coordenador
 from services.checkpoint_confianca_grafica_service import EstadoCheckpoint
+from services.console_checkpoint_grafico_service import exigir_console_grafico
 from services.contexto_instalacao_service import (
+    NOME_LANCADOR_GRAFICO,
     ContextoInstalacaoError,
     resolver_contexto_instalacao,
 )
@@ -19,9 +20,13 @@ from services.diagnostico_publicado_service import (
 )
 from services.importacao_checkpoint_grafico_service import ImportacaoCheckpointError
 from services.instancia_unica_service import SYNCHRONIZE, InstanciaUnicaError
+from services.integridade_host_service import (
+    NOME_INVENTARIO_LANCADOR_GRAFICO,
+    NOME_RUNTIME_LANCADOR_GRAFICO,
+    validar_integridade_lancador_grafico,
+)
 from services.layout_publicavel_service import (
     LayoutPublicavelError,
-    _calcular_sha256,
     _exigir_entrada_regular,
 )
 from services.provisionamento_checkpoint_grafico_service import (
@@ -36,7 +41,6 @@ from services.recuperacao_local_checkpoint_grafico_service import (
 # Somente um lançador dedicado que verifique o pin instalado antes do CreateProcess
 # pode ser aprovado no runtime do host. Nenhum artefato foi aprovado nesta etapa.
 _LANCADORES_APROVADOS: dict[str, str] = {}
-_NOME_LANCADOR = "Sistema-PDV-Graphic-Trust.exe"
 
 _ERROS_CHECKPOINT = (
     OSError, ValueError, ContextoInstalacaoError, DiagnosticoPublicadoError,
@@ -53,22 +57,10 @@ _ERROS_RECUPERACAO = _ERROS_CHECKPOINT + (_EntradaCheckpointError, KeyboardInter
 
 
 def _exigir_console():
-    if sys.platform != "win32":
-        raise _EntradaCheckpointError("O comando exige console Windows interativo.")
-
-    import msvcrt
-
-    from services import diagnostico_win32 as win
-
-    get_mode = win.api(
-        win.KERNEL, "GetConsoleMode", win.BOOL, win.H, ctypes.POINTER(win.DWORD),
-    )
-    for fluxo in (sys.stdin, sys.stdout):
-        modo = win.DWORD()
-        if fluxo is None or not fluxo.isatty() or not get_mode(
-            msvcrt.get_osfhandle(fluxo.fileno()), ctypes.byref(modo),
-        ):
-            raise _EntradaCheckpointError("O comando exige console Windows interativo, sem redirecionamento.")
+    try:
+        exigir_console_grafico()
+    except OSError as erro:
+        raise _EntradaCheckpointError(str(erro)) from erro
 
 
 def _exigir_lancamento_confiavel(contexto):
@@ -79,7 +71,7 @@ def _exigir_lancamento_confiavel(contexto):
     win, host = _validar_host_supervisor(contexto)
     raiz = contexto.raiz_instalacao
     diretorio = raiz / "installer"
-    caminho = diretorio / _NOME_LANCADOR
+    caminho = diretorio / NOME_LANCADOR_GRAFICO
     with win.handle(win.open_process(win.QUERY_PROCESS | SYNCHRONIZE, False, os.getppid())) as pai:
         if win.imagem_processo(pai) != caminho or win.nascimento(pai) >= win.nascimento(host):
             raise _EntradaCheckpointError("O processo pai não comprova a origem do lançamento.")
@@ -88,11 +80,16 @@ def _exigir_lancamento_confiavel(contexto):
             raise _EntradaCheckpointError("A sessão elevada do lançador não foi comprovada.")
         verificar = coordenador._verificar_acl_administrativa_windows
         coordenador._acls_publicacao(contexto, verificar, raiz, (raiz,), protegida=True)
-        coordenador._acls_publicacao(contexto, verificar, raiz, (diretorio, caminho))
+        inventario = diretorio / NOME_INVENTARIO_LANCADOR_GRAFICO
+        runtime = diretorio / NOME_RUNTIME_LANCADOR_GRAFICO
+        coordenador._acls_publicacao(contexto, verificar, raiz, (diretorio,), protegida=True)
+        coordenador._acls_publicacao(contexto, verificar, diretorio,
+                                      (caminho, inventario, *coordenador._arvore_publicacao(runtime)))
         _exigir_entrada_regular(caminho, diretorio=False)
         with win.fixar_leitura(caminho):
-            if _calcular_sha256(caminho) != pin or win.wait(pai, 0) != win.TIMEOUT:
-                raise _EntradaCheckpointError("A integridade ou a presença do lançador não foi comprovada.")
+            validar_integridade_lancador_grafico(diretorio, inventario, pin, instalado=True)
+            if win.wait(pai, 0) != win.TIMEOUT:
+                raise _EntradaCheckpointError("A presença do lançador não foi comprovada.")
 
 
 def _fronteira_publica(fronteira):

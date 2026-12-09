@@ -9,8 +9,11 @@ from dataclasses import asdict
 from pathlib import Path
 
 COMANDO_DIAGNOSTICO = "--t60-diagnosticar-publicacao"
-COMANDO_INSPECAO_GRAFICA = "--t60-inspecionar-checkpoint-grafico"
-COMANDO_RECUPERACAO_GRAFICA = "--t60-recuperar-checkpoint-grafico"
+from services.console_checkpoint_grafico_service import (
+    COMANDO_INSPECAO_GRAFICA,
+    COMANDO_RECUPERACAO_GRAFICA,
+)
+
 _ENTRADA_SETUP_GRAFICO = "--t60-setup-graphic-trust"
 _SETUP_SEM_POLITICA = 10
 _SETUP_APTO = 11
