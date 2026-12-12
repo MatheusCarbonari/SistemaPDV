@@ -1,0 +1,79 @@
+name: Windows AppContainer - piloto de conta padrao
+
+on:
+  push:
+    branches:
+      - ci/windows-appcontainer-probe
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  appcontainer:
+    name: AppContainer real (Windows 2025 / Python 3.14)
+    runs-on: windows-2025
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout do SHA em teste
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Python 3.14 x64
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+
+      - name: Instalar e verificar dependencias
+        shell: pwsh
+        run: |
+          python --version
+          python -c "import struct; assert struct.calcsize('P') == 8, 'Python deve ser x64'"
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao instalar dependencias' }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'Dependencias incompatíveis' }
+
+      - name: Executar AppContainer sob conta Windows padrao
+        shell: pwsh
+        run: |
+          & .\\.github\\scripts\\executar_appcontainer_conta_padrao.ps1 -Python (Get-Command python).Source
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no runner padrao' }
+
+      - name: Exigir exatamente dois testes aprovados e nenhum skip
+        if: always()
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'appcontainer-results.xml')) {
+            throw 'Relatorio JUnit ausente; testes nao executados'
+          }
+          [xml]$relatorio = Get-Content -LiteralPath 'appcontainer-results.xml' -Raw
+          $casos = @($relatorio.SelectNodes('//testcase'))
+          $esperados = @(
+            'test_sid_diagnostico_e_deterministico_e_recusa_perfil_existente'
+            'test_dacl_efetiva_com_appcontainer_real_suspenso'
+          )
+          if ($casos.Count -ne 2) { throw "Esperados 2 testes, encontrados $($casos.Count)" }
+          if (@($casos | ForEach-Object { $_.GetAttribute('name') } | Select-Object -Unique).Count -ne 2) {
+            throw 'Nomes de teste duplicados no relatorio'
+          }
+          foreach ($caso in $casos) {
+            $nome = $caso.GetAttribute('name')
+            if ($nome -notin $esperados) { throw "Teste inesperado: $nome" }
+            if (@($caso.SelectNodes('./failure | ./error | ./skipped')).Count -ne 0) {
+              throw "Teste nao aprovado: $nome"
+            }
+          }
+          Write-Host 'Aceite: exatamente 2 testes aprovados e 0 pulados.'
+
+      - name: Guardar relatorio JUnit
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: appcontainer-junit
+          path: appcontainer-results.xml
+          if-no-files-found: ignore
+          retention-days: 14
