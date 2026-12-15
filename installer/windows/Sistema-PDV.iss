@@ -226,6 +226,108 @@ begin
   Result := Result and (ResultCode = 0);
 end;
 
+function TakeBeginField(var Remaining: String): String;
+var
+  Delimiter: Integer;
+begin
+  Delimiter := Pos('|', Remaining);
+  if Delimiter = 0 then
+    RaiseException('Invalid begin diagnostic');
+  Result := Copy(Remaining, 1, Delimiter - 1);
+  Delete(Remaining, 1, Delimiter);
+end;
+
+function BeginTechnicalCode(const Value: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  if Value = '-' then
+    Exit;
+  Result := False;
+  if Length(Value) <> 8 then
+    Exit;
+  for I := 1 to 8 do
+    if Pos(Value[I], '0123456789ABCDEF') = 0 then
+      Exit;
+  Result := True;
+end;
+
+function ValidateBeginDiagnostic(const Line: String; var Diagnostic: String): Boolean;
+var
+  Remaining, Stage, FailureClass, HResult: String;
+begin
+  Result := False;
+  Diagnostic := '';
+  if (Length(Line) > 128) or (Copy(Line, 1, 13) <> 'PDV_BEGIN_V1|') then
+    Exit;
+  Remaining := Copy(Line, 14, Length(Line));
+  try
+    Stage := TakeBeginField(Remaining);
+    FailureClass := TakeBeginField(Remaining);
+    HResult := TakeBeginField(Remaining);
+  except
+    Exit;
+  end;
+
+  if (Stage <> 'ARGUMENTS') and (Stage <> 'PREFLIGHT') and
+     (Stage <> 'OPERATORS_GROUP') and (Stage <> 'CREATE_DIRECTORY') and
+     (Stage <> 'APPLY_ACL') and (Stage <> 'WRITE_INSTALLING') and
+     (Stage <> 'VERIFY_ACL') and (Stage <> 'WRITE_ID') then
+    Exit;
+  if (FailureClass <> 'UNKNOWN') and (FailureClass <> 'ACCESS_DENIED') and
+     (FailureClass <> 'IDENTITY') and (FailureClass <> 'COMMAND_UNAVAILABLE') and
+     (FailureClass <> 'IO') then
+    Exit;
+  if not BeginTechnicalCode(HResult) or not BeginTechnicalCode(Remaining) then
+    Exit;
+  Diagnostic := Stage + '/' + FailureClass + ' HRESULT=' + HResult +
+    ' WIN32=' + Remaining;
+  Result := True;
+end;
+
+function CaptureBegin(
+  const Filename, Arguments: String;
+  var Diagnostic: String
+): Boolean;
+var
+  ExitCode: Integer;
+  Output: TExecOutput;
+begin
+  Result := False;
+  Diagnostic := 'CAPTURE_UNAVAILABLE';
+  try
+    if not ExecAndCaptureOutput(
+      Filename, Arguments, '', SW_SHOWNORMAL, ewWaitUntilTerminated, ExitCode, Output
+    ) then
+    begin
+      Diagnostic := 'PROCESS_NOT_STARTED WIN32=' + IntToStr(ExitCode);
+      Exit;
+    end;
+    if Output.Error then
+      Exit;
+    if ExitCode = 0 then
+    begin
+      if GetArrayLength(Output.StdErr) <> 0 then
+      begin
+        Diagnostic := 'UNEXPECTED_STDERR';
+        Exit;
+      end;
+      Diagnostic := '';
+      Result := True;
+      Exit;
+    end;
+
+    if GetArrayLength(Output.StdErr) = 1 then
+      if ValidateBeginDiagnostic(Output.StdErr[0], Diagnostic) then
+        Exit;
+    Diagnostic := 'DIAGNOSTIC_UNAVAILABLE EXIT_CODE=' + IntToStr(ExitCode);
+  except
+    Result := False;
+    Diagnostic := 'CAPTURE_UNAVAILABLE';
+  end;
+end;
+
 function AcquireAdministrativeMutex(): Boolean;
 var
   LastError: LongWord;
@@ -289,6 +391,7 @@ var
   ResultCode: Integer;
   IdFile: String;
   IdContent: AnsiString;
+  BeginDiagnostic: String;
   ExpectedDir: String;
 begin
   Result := '';
@@ -317,16 +420,16 @@ begin
   end;
 
   IdFile := ExpandConstant('{tmp}\installation-id.txt');
-  if not RunHelper(
-    'begin',
-    '-InstallationIdFile ' + QuoteArgument(IdFile) +
-      ' -MutexOwnedByInstaller',
-    False,
-    ResultCode
+  if not CaptureBegin(
+    PowerShellPath(),
+    CommonHelperArguments('begin', False) +
+      ' -InstallationIdFile ' + QuoteArgument(IdFile) + ' -MutexOwnedByInstaller',
+    BeginDiagnostic
   ) then
   begin
     Result := 'O provisionamento administrativo falhou. A instalação ' +
-      'permanece bloqueada para manutenção.';
+      'permanece bloqueada para manutenção. Diagnóstico: ' + BeginDiagnostic;
+    Log('T60 begin: ' + BeginDiagnostic);
     Exit;
   end;
   if not LoadStringFromFile(IdFile, IdContent) then

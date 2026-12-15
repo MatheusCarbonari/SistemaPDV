@@ -202,9 +202,12 @@ def test_mutex_de_manutencao_tem_contrato_compartilhado_e_acl_administrativa(
         "EnvironmentId"
     ) in script_inno
     assert "D:P(A;;GA;;;SY)(A;;GA;;;BA)" in script_inno
-    assert script_inno.index("AcquireAdministrativeMutex") < script_inno.index(
-        "RunHelper(\n    'begin'"
-    )
+    prepare = script_inno.split("function PrepareToInstall", 1)[1].split("procedure CurStepChanged", 1)[0]
+    captura = prepare.index("if not CaptureBegin(")
+    leitura = prepare.index("if not LoadStringFromFile")
+    assert prepare.index("if not AcquireAdministrativeMutex() then") < captura < leitura
+    assert " -MutexOwnedByInstaller" in prepare[captura:leitura]
+    assert "Exit;" in prepare[captura:leitura]
     assert "AppMutex={#AppMutexName}" in script_inno
     assert "ReleaseAdministrativeMutex" in script_inno
 

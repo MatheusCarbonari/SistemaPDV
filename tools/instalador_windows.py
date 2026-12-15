@@ -137,7 +137,7 @@ def validar_fonte_instalador(
             "O estado restritivo não precede as demais etapas do provisionamento."
         )
     aquisicao = texto_inno.index("if not AcquireAdministrativeMutex() then")
-    inicio = texto_inno.index("RunHelper(\n    'begin'")
+    inicio = texto_inno.index("if not CaptureBegin(")
     if aquisicao >= inicio:
         raise EmpacotamentoInvalidoError(
             "O mutex de manutenção deve preceder o provisionamento."

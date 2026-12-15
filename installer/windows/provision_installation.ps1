@@ -966,11 +966,13 @@ function New-MaintenanceDocument([string]$installation, [string]$status) {
 }
 
 function Start-Provisioning {
+    $script:BeginStage = "PREFLIGHT"
     Assert-NewInstallation
     if (-not $InstallationIdFile) {
         throw "O instalador não informou o arquivo de retorno da identidade."
     }
     $newId = [guid]::NewGuid().ToString("D")
+    $script:BeginStage = "OPERATORS_GROUP"
     $operatorsSid = Get-OperatorsSid $true
     $data = Join-Path $ProgramDataRoot "data"
     $logs = Join-Path $ProgramDataRoot "logs"
@@ -978,12 +980,17 @@ function Start-Provisioning {
     $administrative = Join-Path $ProgramDataRoot "administrative"
     $manifests = Join-Path $administrative "manifests"
     $maintenance = Join-Path $ProgramDataRoot "maintenance"
+    $script:BeginStage = "CREATE_DIRECTORY"
     New-Item -ItemType Directory -Path $ProgramDataRoot -ErrorAction Stop |
         Out-Null
+    $script:BeginStage = "APPLY_ACL"
     Set-DirectoryContract $ProgramDataRoot $operatorsSid "ReadAndExecute"
+    $script:BeginStage = "CREATE_DIRECTORY"
     New-Item -ItemType Directory -Path $maintenance -ErrorAction Stop |
         Out-Null
+    $script:BeginStage = "APPLY_ACL"
     Set-DirectoryContract $maintenance $operatorsSid "ReadAndExecute"
+    $script:BeginStage = "WRITE_INSTALLING"
     Write-NewUtf8Json (
         Join-Path $maintenance "state.json"
     ) (New-MaintenanceDocument $newId "INSTALLING")
@@ -997,10 +1004,13 @@ function Start-Provisioning {
     )) {
         $directory = $directoryContract.Path
         $rights = $directoryContract.Rights
+        $script:BeginStage = "CREATE_DIRECTORY"
         New-Item -ItemType Directory -Path $directory -ErrorAction Stop |
             Out-Null
+        $script:BeginStage = "APPLY_ACL"
         Set-DirectoryContract $directory $operatorsSid $rights
     }
+    $script:BeginStage = "VERIFY_ACL"
     Assert-DirectoryContract $data $operatorsSid "Modify" $true
     Assert-DirectoryContract $logs $operatorsSid "Modify" $true
     Assert-DirectoryContract $ProgramDataRoot $operatorsSid "ReadAndExecute" $false
@@ -1008,6 +1018,7 @@ function Start-Provisioning {
     Assert-DirectoryContract $administrative $operatorsSid "ReadAndExecute" $false
     Assert-DirectoryContract $manifests $operatorsSid "ReadAndExecute" $false
     Assert-DirectoryContract $maintenance $operatorsSid "ReadAndExecute" $false
+    $script:BeginStage = "WRITE_ID"
     [IO.File]::WriteAllText($InstallationIdFile, $newId, $Utf8NoBom)
 }
 
@@ -1286,10 +1297,56 @@ function Complete-Provisioning {
     }
 }
 
+function Write-BeginDiagnostic([System.Management.Automation.ErrorRecord]$failure) {
+    $hresult = "-"
+    $win32 = "-"
+    $class = "UNKNOWN"
+    $exception = $failure.Exception
+    # Descarta propriedades textuais do ErrorRecord e das exceções encadeadas.
+    for ($depth = 0; $depth -lt 8 -and $null -ne $exception; $depth++) {
+        $hresult = $exception.HResult.ToString("X8", [Globalization.CultureInfo]::InvariantCulture)
+        if ($exception -is [ComponentModel.Win32Exception]) {
+            $win32 = $exception.NativeErrorCode.ToString("X8", [Globalization.CultureInfo]::InvariantCulture)
+        }
+        if ($exception -is [UnauthorizedAccessException] -or
+            $exception -is [Security.SecurityException] -or
+            $hresult -ceq "80070005" -or $win32 -ceq "00000005") {
+            $class = "ACCESS_DENIED"
+        } elseif ($class -ceq "UNKNOWN") {
+            if ($exception -is [Security.Principal.IdentityNotMappedException]) {
+                $class = "IDENTITY"
+            } elseif ($exception -is [System.Management.Automation.CommandNotFoundException]) {
+                $class = "COMMAND_UNAVAILABLE"
+            } elseif ($exception -is [IO.IOException]) {
+                $class = "IO"
+            }
+        }
+        $exception = $exception.InnerException
+    }
+    [Console]::Error.WriteLine("PDV_BEGIN_V1|$script:BeginStage|$class|$hresult|$win32")
+}
+
+function Invoke-BeginProvisioning {
+    $script:BeginStage = "ARGUMENTS"
+    try {
+        Assert-ContractArguments *> $null
+        Start-Provisioning *> $null
+    }
+    catch {
+        try { Write-BeginDiagnostic $_ }
+        catch { }
+        exit 1
+    }
+}
+
+if ($Mode -eq "begin") {
+    Invoke-BeginProvisioning
+    exit 0
+}
+
 Assert-ContractArguments
 switch ($Mode) {
     "preflight" { Assert-NewInstallation }
-    "begin" { Start-Provisioning }
     "finalize" { Complete-Provisioning }
     "check-running" { Assert-NotRunning }
     "check-host" { Invoke-DiagnosticAdministration }
