@@ -271,7 +271,10 @@ begin
   end;
 
   if (Stage <> 'ARGUMENTS') and (Stage <> 'PREFLIGHT') and
-     (Stage <> 'OPERATORS_GROUP') and (Stage <> 'CREATE_DIRECTORY') and
+     (Stage <> 'OPERATORS_LOOKUP') and (Stage <> 'OPERATORS_CREATE') and
+     (Stage <> 'OPERATORS_COMMIT') and (Stage <> 'OPERATORS_DESCRIPTION') and
+     (Stage <> 'OPERATORS_VERIFY') and (Stage <> 'OPERATORS_TRANSLATE') and
+     (Stage <> 'CREATE_DIRECTORY') and
      (Stage <> 'APPLY_ACL') and (Stage <> 'WRITE_INSTALLING') and
      (Stage <> 'VERIFY_ACL') and (Stage <> 'WRITE_ID') then
     Exit;

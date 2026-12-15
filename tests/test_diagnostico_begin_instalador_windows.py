@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Exige Windows."
 @pytest.mark.parametrize(("case", "stage", "kind", "native"), [
     ("arguments", "ARGUMENTS", "UNKNOWN", "-"),
     ("preflight", "PREFLIGHT", "UNKNOWN", "-"),
-    ("group", "OPERATORS_GROUP", "UNKNOWN", "00000020"),
+    ("group", "OPERATORS_LOOKUP", "UNKNOWN", "00000020"),
     ("create", "CREATE_DIRECTORY", "IO", "-"),
     ("apply", "APPLY_ACL", "ACCESS_DENIED", "00000005"),
     ("state", "WRITE_INSTALLING", "IO", "-"),
@@ -90,6 +90,7 @@ $valid = 'PDV_BEGIN_V1|APPLY_ACL|UNKNOWN|80004005|00000020'
 switch ($Case) {
     'success' { exit 0 }
     'valid' { [Console]::Error.WriteLine($valid); exit 9 }
+    'operators' { [Console]::Error.WriteLine($valid.Replace('APPLY_ACL', 'OPERATORS_TRANSLATE')); exit 9 }
     'absent' { exit 9 }
     'sensitive' { [Console]::Error.WriteLine('PDV_BEGIN_V1|APPLY_ACL|UNKNOWN|C:\SENSIVEL\secret|00000020'); exit 9 }
     'unknown_stage' { [Console]::Error.WriteLine($valid.Replace('APPLY_ACL', 'OTHER')); exit 9 }
@@ -141,6 +142,7 @@ end;
 @pytest.mark.parametrize(("case", "expected"), [
     ("success", "CONTINUE"),
     ("valid", "BLOCKED APPLY_ACL/UNKNOWN HRESULT=80004005 WIN32=00000020"),
+    ("operators", "BLOCKED OPERATORS_TRANSLATE/UNKNOWN HRESULT=80004005 WIN32=00000020"),
     ("absent", "BLOCKED DIAGNOSTIC_UNAVAILABLE EXIT_CODE=9"),
     ("sensitive", "BLOCKED DIAGNOSTIC_UNAVAILABLE EXIT_CODE=9"),
     ("unknown_stage", "BLOCKED DIAGNOSTIC_UNAVAILABLE EXIT_CODE=9"),

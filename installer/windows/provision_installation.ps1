@@ -219,26 +219,74 @@ function Assert-NewInstallation {
     }
 }
 
-function Get-OperatorsSid([bool]$create) {
-    $groupPath = "WinNT://$env:COMPUTERNAME/$OperatorsGroup,group"
+function Open-OperatorsGroup {
+    $group = [ADSI]("WinNT://{0}/{1},group" -f [Environment]::MachineName, $OperatorsGroup)
     try {
-        $group = [ADSI]$groupPath
-        $null = $group.psbase.NativeObject
+        $native = $group.psbase.get_NativeObject()
     }
     catch {
-        if (-not $create) {
-            throw "O grupo local de operadores não está disponível."
+        # Only NERR_GroupNotFound from this exact local group bind means absence.
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [Runtime.InteropServices.COMException] -and $cause.HResult -eq 0x800708AC) {
+            return $null
         }
-        $computer = [ADSI]("WinNT://$env:COMPUTERNAME,computer")
-        $group = $computer.Create("group", $OperatorsGroup)
-        $group.SetInfo()
-        $group.Description = "Contas autorizadas a operar o Sistema-PDV"
-        $group.SetInfo()
+        throw
     }
+    if ($null -eq $native) { throw "Invalid local group binding." }
+    return $group
+}
+
+function Assert-OperatorsAdministrator {
+    $current = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $current.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw [UnauthorizedAccessException]::new()
+    }
+}
+
+function New-OperatorsGroup {
+    $computer = [ADSI]("WinNT://{0},computer" -f [Environment]::MachineName)
+    return $computer.Create("group", $OperatorsGroup)
+}
+
+function Resolve-OperatorsSid {
     return [Security.Principal.NTAccount]::new(
-        $env:COMPUTERNAME,
+        [Environment]::MachineName,
         $OperatorsGroup
     ).Translate([Security.Principal.SecurityIdentifier])
+}
+
+function Read-OperatorsAttribute($group, [string]$attribute) {
+    return ,$group.psbase.InvokeGet($attribute)
+}
+
+function Get-OperatorsSid([bool]$create) {
+    $script:BeginStage = "OPERATORS_LOOKUP"
+    $group = Open-OperatorsGroup
+    if ($null -eq $group) {
+        if (-not $create) { throw "Local operators group unavailable." }
+        $script:BeginStage = "OPERATORS_CREATE"
+        Assert-OperatorsAdministrator
+        $group = New-OperatorsGroup
+        $script:BeginStage = "OPERATORS_COMMIT"
+        $null = $group.SetInfo()
+        $script:BeginStage = "OPERATORS_DESCRIPTION"
+        $description = "Contas autorizadas a operar o Sistema-PDV"
+        $null = $group.Put("Description", $description)
+        $null = $group.SetInfo()
+        $script:BeginStage = "OPERATORS_VERIFY"
+        $group = Open-OperatorsGroup
+        if ($null -eq $group -or (Read-OperatorsAttribute $group "Description") -cne $description) {
+            throw "Local group verification failed."
+        }
+    }
+    $script:BeginStage = "OPERATORS_VERIFY"
+    $sid = [Security.Principal.SecurityIdentifier]::new((Read-OperatorsAttribute $group "objectSID"), 0)
+    $script:BeginStage = "OPERATORS_TRANSLATE"
+    $translated = Resolve-OperatorsSid
+    if (-not $sid.Equals($translated)) {
+        throw [Security.Principal.IdentityNotMappedException]::new()
+    }
+    return $sid
 }
 
 function New-AccessRule(
@@ -972,7 +1020,7 @@ function Start-Provisioning {
         throw "O instalador não informou o arquivo de retorno da identidade."
     }
     $newId = [guid]::NewGuid().ToString("D")
-    $script:BeginStage = "OPERATORS_GROUP"
+    $script:BeginStage = "OPERATORS_LOOKUP"
     $operatorsSid = Get-OperatorsSid $true
     $data = Join-Path $ProgramDataRoot "data"
     $logs = Join-Path $ProgramDataRoot "logs"
