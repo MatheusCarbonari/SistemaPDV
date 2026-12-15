@@ -435,7 +435,7 @@ function Replace-Utf8Json([string]$path, $document) {
             ($document | ConvertTo-Json -Compress),
             $Utf8NoBom
         )
-        [IO.File]::Replace($temporary, $path, $null)
+        [IO.File]::Replace($temporary, $path, [System.Management.Automation.Language.NullString]::Value)
     }
     finally {
         Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
@@ -1195,6 +1195,7 @@ function Prepare-NewInstallationFinalization {
     if (-not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
         throw "O executável principal não foi instalado."
     }
+    $script:FinalStage = "FINAL_ACL"
     $operatorsSid = Get-OperatorsSid $false
     Set-DirectoryContract $InstallRoot $operatorsSid "ReadAndExecute"
     Set-DirectoryContract (
@@ -1212,11 +1213,13 @@ function Prepare-NewInstallationFinalization {
     Set-DirectoryContract (
         Join-Path $InstallRoot "maintenance\integrity"
     ) $operatorsSid "ReadAndExecute"
+    $script:FinalStage = "FINAL_INTEGRITY"
     Assert-PayloadIntegrity
     Assert-RegistryIdentity $InstallationId
     if (-not $HostIntegritySha256) { throw "O pin de integridade do Setup está ausente." }
     Assert-TrustedHost $InstallationId $HostIntegritySha256
     Assert-InstalledGraphicLauncher $operatorsSid
+    $script:FinalStage = "FINAL_ACL"
     Assert-DirectoryContract $InstallRoot $operatorsSid "ReadAndExecute" $false
     Assert-DirectoryContract (
         Join-Path $InstallRoot "versions"
@@ -1253,6 +1256,7 @@ function Prepare-NewInstallationFinalization {
         Join-Path $ProgramDataRoot "maintenance"
     ) $operatorsSid "ReadAndExecute" $false
 
+    $script:FinalStage = "FINAL_DESCRIPTOR"
     $descriptorPath = Join-Path (
         Join-Path $ProgramDataRoot "administrative"
     ) "installation.json"
@@ -1267,6 +1271,7 @@ function Prepare-NewInstallationFinalization {
     }
     Write-NewUtf8Json $descriptorPath $descriptor
 
+    $script:FinalStage = "FINAL_SELECTOR"
     $selectorPath = Join-Path $InstallRoot "active-version.json"
     if (Test-Path -LiteralPath $selectorPath) {
         throw "O seletor ativo existente não pode ser sobrescrito."
@@ -1290,20 +1295,26 @@ function Prepare-NewInstallationFinalization {
 }
 
 function Complete-Provisioning {
+    $script:FinalStage = "FINAL_MUTEX"
     $mutex = Enter-FinalizationMutex
     try {
+        $script:FinalStage = "FINAL_INSTALLING"
         $statePath = Join-Path (Join-Path $ProgramDataRoot "maintenance") "state.json"
         Assert-InstallingState $statePath
+        $script:FinalStage = "FINAL_PREPARE"
         Prepare-NewInstallationFinalization
 
         # O host já foi autenticado pelo pin protegido no HKLM64 e pelo pin do Setup.
+        $script:FinalStage = "FINAL_GRAPHIC_REGISTRY"
         $hklm = Open-LocalMachine64 $true
         try {
             $key = $hklm.OpenSubKey("$RegistryBase\$InstallationId", $true)
             try {
                 Assert-GraphicSetupUnused $key
+                $script:FinalStage = "FINAL_GRAPHIC_PROBE"
                 $availability = Invoke-GraphicSetupHost ""
                 if ($availability -eq 11) {
+                    $script:FinalStage = "FINAL_GRAPHIC_PROVISION"
                     $proof = New-GraphicSetupProof $key
                     $mutex.ReleaseMutex()
                     $mutex.Dispose()
@@ -1313,7 +1324,9 @@ function Complete-Provisioning {
                     if ($result -ne 0) {
                         throw "O host recusou o provisionamento inicial ou deixou resultado incerto."
                     }
+                    $script:FinalStage = "FINAL_REACQUIRE"
                     $mutex = Enter-FinalizationMutex
+                    $script:FinalStage = "FINAL_HOST_RECHECK"
                     Assert-NoProcessRunning
                     Assert-TrustedHost $InstallationId $HostIntegritySha256
                     if ((Get-RegistryText $key "GraphicTrustProvisioningState") -cne "ready-v1") {
@@ -1332,10 +1345,13 @@ function Complete-Provisioning {
             $hklm.Dispose()
         }
 
+        $script:FinalStage = "FINAL_STATE_RECHECK"
         Assert-InstallingState $statePath
+        $script:FinalStage = "FINAL_PUBLISH_IDLE"
         Replace-Utf8Json $statePath (
             New-MaintenanceDocument $InstallationId "IDLE"
         )
+        $script:FinalStage = "FINAL_RELEASE"
     }
     finally {
         if ($null -ne $mutex) {
@@ -1345,7 +1361,7 @@ function Complete-Provisioning {
     }
 }
 
-function Write-BeginDiagnostic([System.Management.Automation.ErrorRecord]$failure) {
+function Write-ProvisioningDiagnostic([System.Management.Automation.ErrorRecord]$failure, [bool]$final) {
     $hresult = "-"
     $win32 = "-"
     $class = "UNKNOWN"
@@ -1367,11 +1383,34 @@ function Write-BeginDiagnostic([System.Management.Automation.ErrorRecord]$failur
                 $class = "COMMAND_UNAVAILABLE"
             } elseif ($exception -is [IO.IOException]) {
                 $class = "IO"
+            } elseif ($final -and $exception -is [ArgumentException]) {
+                $class = "ARGUMENT"
             }
         }
         $exception = $exception.InnerException
     }
-    [Console]::Error.WriteLine("PDV_BEGIN_V1|$script:BeginStage|$class|$hresult|$win32")
+    if ($final) {
+        [Console]::Error.WriteLine("PDV_FINAL_V1|$script:FinalStage|$class|$hresult|$win32")
+    } else {
+        [Console]::Error.WriteLine("PDV_BEGIN_V1|$script:BeginStage|$class|$hresult|$win32")
+    }
+}
+
+function Write-BeginDiagnostic($failure) {
+    Write-ProvisioningDiagnostic $failure $false
+}
+
+function Invoke-FinalProvisioning {
+    $script:FinalStage = "FINAL_ARGUMENTS"
+    try {
+        Assert-ContractArguments *> $null
+        Complete-Provisioning *> $null
+    }
+    catch {
+        try { Write-ProvisioningDiagnostic $_ $true }
+        catch { }
+        exit 1
+    }
 }
 
 function Invoke-BeginProvisioning {
@@ -1387,6 +1426,11 @@ function Invoke-BeginProvisioning {
     }
 }
 
+if ($Mode -eq "finalize") {
+    Invoke-FinalProvisioning
+    exit 0
+}
+
 if ($Mode -eq "begin") {
     Invoke-BeginProvisioning
     exit 0
@@ -1395,7 +1439,6 @@ if ($Mode -eq "begin") {
 Assert-ContractArguments
 switch ($Mode) {
     "preflight" { Assert-NewInstallation }
-    "finalize" { Complete-Provisioning }
     "check-running" { Assert-NotRunning }
     "check-host" { Invoke-DiagnosticAdministration }
     "provision-diagnostic" { Invoke-DiagnosticAdministration }

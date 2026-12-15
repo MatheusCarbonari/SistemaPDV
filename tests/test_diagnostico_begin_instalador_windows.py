@@ -87,7 +87,19 @@ def inno_capture_probe(tmp_path_factory):
     ps.write_text(r"""
 param([string]$Case)
 $valid = 'PDV_BEGIN_V1|APPLY_ACL|UNKNOWN|80004005|00000020'
+$final = 'PDV_FINAL_V1|FINAL_PUBLISH_IDLE|ARGUMENT|80070057|-'
 switch ($Case) {
+    'final_ok' { exit 0 }
+    'final_replace' { [Console]::Error.WriteLine($final); exit 1 }
+    'final_release' { [Console]::Error.WriteLine($final.Replace('PUBLISH_IDLE','RELEASE')); exit 1 }
+    'final_probe' { [Console]::Error.WriteLine($final.Replace('PUBLISH_IDLE','GRAPHIC_PROBE')); exit 1 }
+    'final_wrong_mode' { [Console]::Error.WriteLine($valid); exit 1 }
+    'final_conflict' { [Console]::Error.WriteLine($final); exit 0 }
+    'final_exit' { [Console]::Error.WriteLine($final); exit 9 }
+    'final_stdout' { [Console]::WriteLine('SENSIVEL'); exit 0 }
+    'final_bad' { [Console]::Error.WriteLine($final.Replace('80070057','SENSIVEL')); exit 1 }
+    'final_stage' { [Console]::Error.WriteLine($final.Replace('PUBLISH_IDLE','SENSIVEL')); exit 1 }
+    'final_missing' { exit 1 }
     'success' { exit 0 }
     'valid' { [Console]::Error.WriteLine($valid); exit 9 }
     'operators' { [Console]::Error.WriteLine($valid.Replace('APPLY_ACL', 'OPERATORS_TRANSLATE')); exit 9 }
@@ -124,7 +136,17 @@ begin
   Filename := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   if Scenario = 'start_failure' then
     Filename := ExpandConstant('{src}\missing.exe');
-  if CaptureBegin(Filename, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+  if Pos('final_', Scenario) = 1 then
+  begin
+    if CaptureProvisioning(Filename, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+         ExpandConstant('{src}\simulated-helper.ps1') + '" ' + Scenario, True, Diagnostic) then
+      Log('PDV_TEST=CONTINUE')
+    else if Pos('antes da', FinalFailureMessage(Diagnostic)) > 0 then
+      Log('PDV_TEST=BEFORE ' + Diagnostic)
+    else if Pos('incerto', FinalFailureMessage(Diagnostic)) > 0 then
+      Log('PDV_TEST=UNCERTAIN ' + Diagnostic);
+  end
+  else if CaptureBegin(Filename, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
        ExpandConstant('{src}\simulated-helper.ps1') + '" ' + Scenario, Diagnostic) then
     Log('PDV_TEST=CONTINUE')
   else
@@ -140,6 +162,17 @@ end;
 
 
 @pytest.mark.parametrize(("case", "expected"), [
+    ("final_ok", "CONTINUE"),
+    ("final_replace", "UNCERTAIN FINAL_PUBLISH_IDLE/ARGUMENT HRESULT=80070057 WIN32=-"),
+    ("final_release", "UNCERTAIN FINAL_RELEASE/ARGUMENT HRESULT=80070057 WIN32=-"),
+    ("final_probe", "BEFORE FINAL_GRAPHIC_PROBE/ARGUMENT HRESULT=80070057 WIN32=-"),
+    ("final_wrong_mode", "UNCERTAIN DIAGNOSTIC_UNAVAILABLE EXIT_CODE=1"),
+    ("final_conflict", "UNCERTAIN UNEXPECTED_STDERR"),
+    ("final_exit", "UNCERTAIN DIAGNOSTIC_UNAVAILABLE EXIT_CODE=9"),
+    ("final_stdout", "UNCERTAIN UNEXPECTED_STDOUT"),
+    ("final_bad", "UNCERTAIN DIAGNOSTIC_UNAVAILABLE EXIT_CODE=1"),
+    ("final_stage", "UNCERTAIN DIAGNOSTIC_UNAVAILABLE EXIT_CODE=1"),
+    ("final_missing", "UNCERTAIN DIAGNOSTIC_UNAVAILABLE EXIT_CODE=1"),
     ("success", "CONTINUE"),
     ("valid", "BLOCKED APPLY_ACL/UNKNOWN HRESULT=80004005 WIN32=00000020"),
     ("operators", "BLOCKED OPERATORS_TRANSLATE/UNKNOWN HRESULT=80004005 WIN32=00000020"),

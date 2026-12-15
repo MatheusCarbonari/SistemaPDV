@@ -253,13 +253,15 @@ begin
   Result := True;
 end;
 
-function ValidateBeginDiagnostic(const Line: String; var Diagnostic: String): Boolean;
+function ValidateProvisioningDiagnostic(const Line: String; IsFinal: Boolean; var Diagnostic: String): Boolean;
 var
   Remaining, Stage, FailureClass, HResult: String;
 begin
   Result := False;
   Diagnostic := '';
-  if (Length(Line) > 128) or (Copy(Line, 1, 13) <> 'PDV_BEGIN_V1|') then
+  if (Length(Line) > 128) or
+     (IsFinal and (Copy(Line, 1, 13) <> 'PDV_FINAL_V1|')) or
+     (not IsFinal and (Copy(Line, 1, 13) <> 'PDV_BEGIN_V1|')) then
     Exit;
   Remaining := Copy(Line, 14, Length(Line));
   try
@@ -270,7 +272,27 @@ begin
     Exit;
   end;
 
-  if (Stage <> 'ARGUMENTS') and (Stage <> 'PREFLIGHT') and
+  if IsFinal then
+  begin
+    if (Stage <> 'FINAL_ARGUMENTS') and
+       (Stage <> 'FINAL_MUTEX') and
+       (Stage <> 'FINAL_INSTALLING') and
+       (Stage <> 'FINAL_PREPARE') and
+       (Stage <> 'FINAL_ACL') and
+       (Stage <> 'FINAL_INTEGRITY') and
+       (Stage <> 'FINAL_DESCRIPTOR') and
+       (Stage <> 'FINAL_SELECTOR') and
+       (Stage <> 'FINAL_GRAPHIC_REGISTRY') and
+       (Stage <> 'FINAL_GRAPHIC_PROBE') and
+       (Stage <> 'FINAL_GRAPHIC_PROVISION') and
+       (Stage <> 'FINAL_REACQUIRE') and
+       (Stage <> 'FINAL_HOST_RECHECK') and
+       (Stage <> 'FINAL_STATE_RECHECK') and
+       (Stage <> 'FINAL_PUBLISH_IDLE') and
+       (Stage <> 'FINAL_RELEASE') then
+      Exit;
+  end
+  else if (Stage <> 'ARGUMENTS') and (Stage <> 'PREFLIGHT') and
      (Stage <> 'OPERATORS_LOOKUP') and (Stage <> 'OPERATORS_CREATE') and
      (Stage <> 'OPERATORS_COMMIT') and (Stage <> 'OPERATORS_DESCRIPTION') and
      (Stage <> 'OPERATORS_VERIFY') and (Stage <> 'OPERATORS_TRANSLATE') and
@@ -280,7 +302,7 @@ begin
     Exit;
   if (FailureClass <> 'UNKNOWN') and (FailureClass <> 'ACCESS_DENIED') and
      (FailureClass <> 'IDENTITY') and (FailureClass <> 'COMMAND_UNAVAILABLE') and
-     (FailureClass <> 'IO') then
+     (FailureClass <> 'IO') and (not IsFinal or (FailureClass <> 'ARGUMENT')) then
     Exit;
   if not BeginTechnicalCode(HResult) or not BeginTechnicalCode(Remaining) then
     Exit;
@@ -289,8 +311,9 @@ begin
   Result := True;
 end;
 
-function CaptureBegin(
+function CaptureProvisioning(
   const Filename, Arguments: String;
+  IsFinal: Boolean;
   var Diagnostic: String
 ): Boolean;
 var
@@ -309,6 +332,11 @@ begin
     end;
     if Output.Error then
       Exit;
+    if IsFinal and (GetArrayLength(Output.StdOut) <> 0) then
+    begin
+      Diagnostic := 'UNEXPECTED_STDOUT';
+      Exit;
+    end;
     if ExitCode = 0 then
     begin
       if GetArrayLength(Output.StdErr) <> 0 then
@@ -321,14 +349,30 @@ begin
       Exit;
     end;
 
-    if GetArrayLength(Output.StdErr) = 1 then
-      if ValidateBeginDiagnostic(Output.StdErr[0], Diagnostic) then
+    if (GetArrayLength(Output.StdErr) = 1) and (not IsFinal or (ExitCode = 1)) then
+      if ValidateProvisioningDiagnostic(Output.StdErr[0], IsFinal, Diagnostic) then
         Exit;
     Diagnostic := 'DIAGNOSTIC_UNAVAILABLE EXIT_CODE=' + IntToStr(ExitCode);
   except
     Result := False;
     Diagnostic := 'CAPTURE_UNAVAILABLE';
   end;
+end;
+
+function CaptureBegin(const Filename, Arguments: String; var Diagnostic: String): Boolean;
+begin
+  Result := CaptureProvisioning(Filename, Arguments, False, Diagnostic);
+end;
+
+function FinalFailureMessage(const Diagnostic: String): String;
+begin
+  if (Pos('FINAL_', Diagnostic) = 1) and
+     (Pos('FINAL_PUBLISH_IDLE/', Diagnostic) <> 1) and
+     (Pos('FINAL_RELEASE/', Diagnostic) <> 1) then
+    Result := 'A finalização falhou antes da publicação de IDLE. '
+  else
+    Result := 'A finalização falhou. O estado de publicação de IDLE é incerto. ';
+  Result := Result + 'A instalação exige manutenção. Diagnóstico: ' + Diagnostic;
 end;
 
 function AcquireAdministrativeMutex(): Boolean;
@@ -451,21 +495,21 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ResultCode: Integer;
+  Diagnostic: String;
 begin
   if CurStep = ssPostInstall then
   begin
     ReleaseAdministrativeMutex();
-    if not RunHelper(
-      'finalize',
-      '-InstallationId ' + QuoteArgument(InstallationId),
-      False,
-      ResultCode
+    if not CaptureProvisioning(
+      PowerShellPath(),
+      CommonHelperArguments('finalize', False) +
+        ' -InstallationId ' + QuoteArgument(InstallationId),
+      True, Diagnostic
     ) then
-      RaiseException(
-        'A validação final falhou. O estado IDLE não foi publicado e a ' +
-        'instalação exige manutenção.'
-      );
+    begin
+      Log('T60 finalize: ' + Diagnostic);
+      RaiseException(FinalFailureMessage(Diagnostic));
+    end;
   end;
 end;
 
