@@ -1125,6 +1125,12 @@ function Assert-InstallingState([string]$statePath) {
     }
 }
 
+function Stop-GraphicSetupCall([string]$kind) {
+    $failure = [InvalidOperationException]::new()
+    $failure.Data["GraphicSetupFailure"] = $kind
+    throw $failure
+}
+
 function Invoke-GraphicSetupHost([string]$proof) {
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = Join-Path $InstallRoot "maintenance\Sistema-PDV-Maintenance.exe"
@@ -1132,6 +1138,8 @@ function Invoke-GraphicSetupHost([string]$proof) {
     $start.Arguments = "--t60-setup-graphic-trust"
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
     $start.CreateNoWindow = $true
     # O host congelado e seus subprocessos não precisam do ambiente do chamador.
     $start.EnvironmentVariables.Clear()
@@ -1139,20 +1147,55 @@ function Invoke-GraphicSetupHost([string]$proof) {
     $start.EnvironmentVariables['SystemRoot'] = $windows
     $start.EnvironmentVariables['WINDIR'] = $windows
     $start.EnvironmentVariables['PATH'] = [Environment]::SystemDirectory
-    $process = [Diagnostics.Process]::Start($start)
+    try { $process = [Diagnostics.Process]::Start($start) }
+    catch { Stop-GraphicSetupCall "HOST_START_FAILED" }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $timeout = 600000
     try {
-        if ($proof) {
-            $process.StandardInput.WriteLine($proof)
+        # Detecta o primeiro byte de cada canal e descarta o restante em blocos.
+        # Nenhuma leitura depende de quebra de linha ou do encerramento do filho.
+        $streams = [Collections.Generic.List[IO.Stream]]::new()
+        $streams.Add($process.StandardOutput.BaseStream)
+        $streams.Add($process.StandardError.BaseStream)
+        $pending = [Collections.Generic.List[Threading.Tasks.Task]]::new()
+        $drains = [Collections.Generic.List[Threading.Tasks.Task]]::new()
+        foreach ($stream in $streams) {
+            $pending.Add($stream.ReadAsync([byte[]]::new(1), 0, 1))
         }
+        if ($proof) { $process.StandardInput.WriteLine($proof) }
         $process.StandardInput.Close()
-        if (-not $process.WaitForExit(600000)) {
-            try { $process.Kill() } catch [InvalidOperationException] { }
-            throw "O host gráfico não concluiu a chamada do Setup no prazo."
+        while ($pending.Count) {
+            $remaining = [Math]::Max(0, [int]($timeout - $clock.ElapsedMilliseconds))
+            $i = [Threading.Tasks.Task]::WaitAny($pending.ToArray(), $remaining)
+            if ($i -lt 0) { Stop-GraphicSetupCall "HOST_TIMEOUT" }
+            if ($pending[$i].GetAwaiter().GetResult() -gt 0) {
+                $drains.Add($streams[$i].CopyToAsync([IO.Stream]::Null, 16384))
+            }
+            $pending.RemoveAt($i)
+            $streams.RemoveAt($i)
         }
-        return $process.ExitCode
+        $remaining = [Math]::Max(0, [int]($timeout - $clock.ElapsedMilliseconds))
+        if (-not $process.WaitForExit($remaining)) { Stop-GraphicSetupCall "HOST_TIMEOUT" }
+        $remaining = [Math]::Max(0, [int]($timeout - $clock.ElapsedMilliseconds))
+        if (-not [Threading.Tasks.Task]::WaitAll($drains.ToArray(), $remaining)) {
+            Stop-GraphicSetupCall "HOST_TIMEOUT"
+        }
+        $code = $process.ExitCode
+        if ($code -eq 1) { Stop-GraphicSetupCall "HOST_REJECTED" }
+        if ($code -eq 5) { Stop-GraphicSetupCall "HOST_ACCESS_DENIED" }
+        if (($proof -and $code -ne 0) -or (-not $proof -and $code -notin @(10, 11))) {
+            Stop-GraphicSetupCall "HOST_UNEXPECTED_EXIT"
+        }
+        if ($drains.Count) { Stop-GraphicSetupCall "HOST_OUTPUT_INVALID" }
+        return $code
     }
     finally {
-        $process.Dispose()
+        try {
+            if (-not $process.HasExited) {
+                try { $process.Kill() } catch [InvalidOperationException] { }
+            }
+        }
+        finally { $process.Dispose() }
     }
 }
 
@@ -1366,6 +1409,14 @@ function Write-ProvisioningDiagnostic([System.Management.Automation.ErrorRecord]
     $win32 = "-"
     $class = "UNKNOWN"
     $exception = $failure.Exception
+    if ($final -and $script:FinalStage -cin @("FINAL_GRAPHIC_PROBE", "FINAL_GRAPHIC_PROVISION")) {
+        $kind = $exception.Data["GraphicSetupFailure"]
+        if ($kind -cin @("HOST_REJECTED", "HOST_ACCESS_DENIED", "HOST_UNEXPECTED_EXIT",
+                "HOST_START_FAILED", "HOST_TIMEOUT", "HOST_OUTPUT_INVALID")) {
+            [Console]::Error.WriteLine("PDV_FINAL_V1|$script:FinalStage|$kind|-|-")
+            return
+        }
+    }
     # Descarta propriedades textuais do ErrorRecord e das exceções encadeadas.
     for ($depth = 0; $depth -lt 8 -and $null -ne $exception; $depth++) {
         $hresult = $exception.HResult.ToString("X8", [Globalization.CultureInfo]::InvariantCulture)

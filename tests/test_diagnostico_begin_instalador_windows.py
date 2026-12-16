@@ -2,13 +2,15 @@
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 
 import pytest
 
 from tests.test_instalador_windows import SCRIPT_INNO, _localizar_iscc_7
-from tests.test_integridade_host_windows import _script
+from tests.test_integridade_host_windows import _CARREGAR_HELPER, _script
+from tests.test_provisionamento_payload_windows import HELPER
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Exige Windows.")
 
@@ -78,17 +80,98 @@ exit 0
 
 
 @pytest.fixture(scope="module")
-def inno_capture_probe(tmp_path_factory):
+def child_exe(tmp_path_factory):
+    exe = tmp_path_factory.mktemp("host-test") / "Sistema-PDV-Maintenance.exe"
+    proc = _script(r"""
+Add-Type -OutputAssembly $env:PDV_TEST_EXE -OutputType ConsoleApplication -TypeDefinition '
+using System;
+using System.IO;
+using System.Threading;
+public static class HostProbe {
+    static void Flood(TextWriter dst) {
+        string block = "SENSIVEL" + new String((char)88, 16384);
+        for (int i = 0; i < 512; i++) dst.Write(block);
+        dst.Flush();
+    }
+    public static int Main() {
+        string mode = File.ReadAllText("case.txt");
+        if (mode == "timeout") { Thread.Sleep(30000); return 10; }
+        if (mode == "flood") {
+            Thread t = new Thread(() => Flood(Console.Error));
+            t.Start(); Flood(Console.Out); t.Join();
+            return 10;
+        }
+        if (mode == "reject") {
+            Console.Error.WriteLine("SENSIVEL");
+            return 1;
+        }
+        if (mode == "noise") { Console.Out.Write("SENSIVEL"); return 10; }
+        return Int32.Parse(mode);
+    }
+}
+'
+""", PDV_TEST_EXE=str(exe))
+    assert proc.returncode == 0, proc.stderr
+    return exe
+
+
+def _install_child(root, exe, mode):
+    folder = root / "maintenance"
+    folder.mkdir()
+    if mode != "missing":
+        shutil.copyfile(exe, folder / exe.name)
+    (folder / "case.txt").write_text(mode, encoding="ascii")
+
+
+_PROBE = r"""
+$InstallRoot = $env:PDV_TEST_ROOT
+function Assert-ContractArguments {}
+function Complete-Provisioning {
+    $script:FinalStage = "FINAL_GRAPHIC_PROBE"
+    if ((Invoke-GraphicSetupHost '') -ne 10) { throw 'unexpected return' }
+}
+Invoke-FinalProvisioning
+exit 0
+"""
+
+
+@pytest.mark.parametrize(("mode", "failure"), [
+    ("10", None), ("1", "REJECTED"), ("reject", "REJECTED"), ("5", "ACCESS_DENIED"),
+    ("0", "UNEXPECTED_EXIT"), ("87", "UNEXPECTED_EXIT"), ("noise", "OUTPUT_INVALID"),
+    ("flood", "OUTPUT_INVALID"), ("timeout", "TIMEOUT"), ("missing", "START_FAILED"),
+])
+def test_host_real_isola_canais(tmp_path, child_exe, mode, failure):
+    _install_child(tmp_path, child_exe, mode)
+    # Reduz somente o prazo da cópia em memória, sem parâmetro no Setup.
+    limit = r"""
+$body = ${function:Invoke-GraphicSetupHost}.ToString()
+if (-not $body.Contains('$timeout = 600000')) { throw 'missing deadline' }
+${function:Invoke-GraphicSetupHost} = [scriptblock]::Create($body.Replace('$timeout = 600000', '$timeout = 1500'))
+""" if mode == "timeout" else ""
+    proc = _script(limit + _PROBE, PDV_TEST_ROOT=str(tmp_path))
+    assert proc.stdout == ""
+    assert proc.returncode == (1 if failure else 0)
+    assert proc.stderr == (f"PDV_FINAL_V1|FINAL_GRAPHIC_PROBE|HOST_{failure}|-|-\n" if failure else "")
+
+
+@pytest.fixture(scope="module")
+def inno_capture_probe(tmp_path_factory, child_exe):
     tmp_path = tmp_path_factory.mktemp("inno-capture")
     compiler = _localizar_iscc_7()
     if compiler is None:
         pytest.skip("Inno Setup 7 ausente")
+    _install_child(tmp_path, child_exe, "reject")
     ps = tmp_path / "simulated-helper.ps1"
     ps.write_text(r"""
 param([string]$Case)
+if ($Case -eq 'final_child') {
+""" + _CARREGAR_HELPER + _PROBE + r"""
+}
 $valid = 'PDV_BEGIN_V1|APPLY_ACL|UNKNOWN|80004005|00000020'
 $final = 'PDV_FINAL_V1|FINAL_PUBLISH_IDLE|ARGUMENT|80070057|-'
 switch ($Case) {
+    'final_host_code' { [Console]::Error.WriteLine('PDV_FINAL_V1|FINAL_GRAPHIC_PROBE|HOST_REJECTED|00000001|-'); exit 1 }
+    'final_host_stage' { [Console]::Error.WriteLine('PDV_FINAL_V1|FINAL_RELEASE|HOST_REJECTED|-|-'); exit 1 }
     'final_ok' { exit 0 }
     'final_replace' { [Console]::Error.WriteLine($final); exit 1 }
     'final_release' { [Console]::Error.WriteLine($final.Replace('PUBLISH_IDLE','RELEASE')); exit 1 }
@@ -162,6 +245,9 @@ end;
 
 
 @pytest.mark.parametrize(("case", "expected"), [
+    ("final_child", "BEFORE FINAL_GRAPHIC_PROBE/HOST_REJECTED"),
+    ("final_host_code", "UNCERTAIN DIAGNOSTIC_UNAVAILABLE EXIT_CODE=1"),
+    ("final_host_stage", "UNCERTAIN DIAGNOSTIC_UNAVAILABLE EXIT_CODE=1"),
     ("final_ok", "CONTINUE"),
     ("final_replace", "UNCERTAIN FINAL_PUBLISH_IDLE/ARGUMENT HRESULT=80070057 WIN32=-"),
     ("final_release", "UNCERTAIN FINAL_RELEASE/ARGUMENT HRESULT=80070057 WIN32=-"),
@@ -193,7 +279,10 @@ def test_inno_real_bloqueia_falha_e_registra_apenas_protocolo(inno_capture_probe
     proc = subprocess.run([
         str(inno_capture_probe), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
         f"/LOG={log}", f"/Case={case}",
-    ], check=False, env={key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}, timeout=60)
+    ], check=False, env={
+        **{key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"},
+        "PDV_TEST_HELPER": str(HELPER), "PDV_TEST_ROOT": str(inno_capture_probe.parent),
+    }, timeout=60)
     assert proc.returncode != 0  # InitializeSetup sempre encerra a sonda antes de instalar.
     output = log.read_text(encoding="utf-8-sig")
     records = [line.split("PDV_TEST=", 1)[1] for line in output.splitlines() if "PDV_TEST=" in line]

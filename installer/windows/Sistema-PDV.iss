@@ -300,6 +300,17 @@ begin
      (Stage <> 'APPLY_ACL') and (Stage <> 'WRITE_INSTALLING') and
      (Stage <> 'VERIFY_ACL') and (Stage <> 'WRITE_ID') then
     Exit;
+  if IsFinal and ((Stage = 'FINAL_GRAPHIC_PROBE') or (Stage = 'FINAL_GRAPHIC_PROVISION')) and
+     ((FailureClass = 'HOST_REJECTED') or (FailureClass = 'HOST_ACCESS_DENIED') or
+      (FailureClass = 'HOST_UNEXPECTED_EXIT') or (FailureClass = 'HOST_START_FAILED') or
+      (FailureClass = 'HOST_TIMEOUT') or (FailureClass = 'HOST_OUTPUT_INVALID')) then
+  begin
+    if (HResult <> '-') or (Remaining <> '-') then
+      Exit;
+    Diagnostic := Stage + '/' + FailureClass;
+    Result := True;
+    Exit;
+  end;
   if (FailureClass <> 'UNKNOWN') and (FailureClass <> 'ACCESS_DENIED') and
      (FailureClass <> 'IDENTITY') and (FailureClass <> 'COMMAND_UNAVAILABLE') and
      (FailureClass <> 'IO') and (not IsFinal or (FailureClass <> 'ARGUMENT')) then
