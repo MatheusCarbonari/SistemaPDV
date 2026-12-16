@@ -50,6 +50,7 @@
 #endif
 
 #define AppDisplayName "Sistema-PDV - " + EnvironmentDisplay
+#define CatalogMutexName "Global\Sistema-PDV-" + ProductId + "-InstallationCatalog"
 #define AppMutexName "Global\Sistema-PDV-" + ProductId + "-" + EnvironmentId
 
 [Setup]
@@ -110,13 +111,7 @@ Type: dirifempty; Name: "{app}\maintenance\integrity"
 Type: dirifempty; Name: "{app}\maintenance"
 
 [Registry]
-Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "ProductId"; ValueData: "{#ProductId}"; Flags: uninsdeletekey
-Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "Environment"; ValueData: "{#Environment}"
-Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "EnvironmentId"; ValueData: "{#EnvironmentId}"
-Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "InstallationId"; ValueData: "{code:GetInstallationId}"
-Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "InstallRoot"; ValueData: "{app}"
-Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "ExecutablePath"; ValueData: "{app}\Sistema-PDV.exe"
-Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; ValueType: string; ValueName: "HostIntegritySha256"; ValueData: "{#HostIntegritySha256}"
+Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; Flags: dontcreatekey uninsdeletekey
 
 [Icons]
 Name: "{commonprograms}\{#AppDisplayName}"; Filename: "{app}\Sistema-PDV.exe"; WorkingDir: "{app}"
@@ -133,7 +128,7 @@ type
 var
   InstallationId: String;
   ProvisioningStarted: Boolean;
-  AdministrativeMutex: THandle;
+  AdministrativeMutex, CatalogMutex: THandle;
 
 const
   ERROR_ALREADY_EXISTS = 183;
@@ -298,7 +293,8 @@ begin
      (Stage <> 'OPERATORS_VERIFY') and (Stage <> 'OPERATORS_TRANSLATE') and
      (Stage <> 'CREATE_DIRECTORY') and
      (Stage <> 'APPLY_ACL') and (Stage <> 'WRITE_INSTALLING') and
-     (Stage <> 'VERIFY_ACL') and (Stage <> 'WRITE_ID') then
+     (Stage <> 'VERIFY_ACL') and (Stage <> 'REGISTRY_CATALOG') and
+     (Stage <> 'REGISTRY_IDENTITY') and (Stage <> 'WRITE_ID') then
     Exit;
   if IsFinal and ((Stage = 'FINAL_GRAPHIC_PROBE') or (Stage = 'FINAL_GRAPHIC_PROVISION')) and
      ((FailureClass = 'HOST_REJECTED') or (FailureClass = 'HOST_ACCESS_DENIED') or
@@ -386,7 +382,7 @@ begin
   Result := Result + 'A instalação exige manutenção. Diagnóstico: ' + Diagnostic;
 end;
 
-function AcquireAdministrativeMutex(): Boolean;
+function AcquireExclusiveMutex(const Name: String; var Handle: THandle): Boolean;
 var
   LastError: LongWord;
   SecurityAttributes: TSecurityAttributes;
@@ -394,7 +390,7 @@ var
   SecurityDescriptorSize: LongWord;
 begin
   Result := False;
-  if AdministrativeMutex <> 0 then
+  if Handle <> 0 then
   begin
     Result := True;
     Exit;
@@ -411,36 +407,76 @@ begin
   SecurityAttributes.Length := SizeOf(SecurityAttributes);
   SecurityAttributes.SecurityDescriptor := SecurityDescriptor;
   SecurityAttributes.InheritHandle := 0;
-  AdministrativeMutex := CreateMutex(
+  Handle := CreateMutex(
     SecurityAttributes,
     True,
-    '{#AppMutexName}'
+    Name
   );
   LastError := GetLastError();
   LocalFree(SecurityDescriptor);
-  if AdministrativeMutex = 0 then
+  if Handle = 0 then
     Exit;
   if LastError = ERROR_ALREADY_EXISTS then
   begin
-    CloseHandle(AdministrativeMutex);
-    AdministrativeMutex := 0;
+    CloseHandle(Handle);
+    Handle := 0;
     Exit;
   end;
   Result := True;
 end;
 
+procedure ReleaseExclusiveMutex(var Handle: THandle);
+begin
+  if Handle <> 0 then
+  begin
+    ReleaseMutex(Handle);
+    CloseHandle(Handle);
+    Handle := 0;
+  end;
+end;
+
+function AcquireAdministrativeMutex(): Boolean;
+begin
+  Result := AcquireExclusiveMutex('{#AppMutexName}', AdministrativeMutex);
+  if Result then
+  begin
+    Result := AcquireExclusiveMutex('{#CatalogMutexName}', CatalogMutex);
+    if not Result then
+      ReleaseExclusiveMutex(AdministrativeMutex);
+  end;
+end;
+
 procedure ReleaseAdministrativeMutex();
 begin
-  if AdministrativeMutex <> 0 then
-  begin
-    ReleaseMutex(AdministrativeMutex);
-    CloseHandle(AdministrativeMutex);
-    AdministrativeMutex := 0;
-  end;
+  ReleaseExclusiveMutex(CatalogMutex);
+  ReleaseExclusiveMutex(AdministrativeMutex);
+end;
+
+function ValidInstallationId(const Id: String): Boolean;
+var
+  I: Integer;
+  Key, Value: String;
+begin
+  Result := False;
+  if Length(Id) <> 36 then Exit;
+  for I := 1 to 36 do
+    if (I = 9) or (I = 14) or (I = 19) or (I = 24) then
+    begin
+      if Id[I] <> '-' then Exit;
+    end
+    else if Pos(Id[I], '0123456789abcdef') = 0 then Exit;
+  Key := 'SOFTWARE\Sistema-PDV\Installations\' + Id;
+  if not RegQueryStringValue(HKLM64, Key, 'InstallationId', Value) or (Value <> Id) then Exit;
+  if not RegQueryStringValue(HKLM64, Key, 'EnvironmentId', Value) or (Value <> '{#EnvironmentId}') then Exit;
+  if not RegQueryStringValue(HKLM64, Key, 'ProductId', Value) or (Value <> '{#ProductId}') then Exit;
+  if not RegQueryStringValue(HKLM64, Key, 'InstallRoot', Value) or (Value <> ExpandConstant('{app}')) then Exit;
+  Result := True;
 end;
 
 function GetInstallationId(Param: String): String;
 begin
+  if not ValidInstallationId(InstallationId) then
+    RaiseException('Identidade de desinstalação não comprovada.');
   Result := InstallationId;
 end;
 
@@ -496,9 +532,9 @@ begin
     Exit;
   end;
   InstallationId := Trim(String(IdContent));
-  if Length(InstallationId) <> 36 then
+  if not ValidInstallationId(InstallationId) then
   begin
-    Result := 'O GUID da instalação possui formato inválido.';
+    Result := 'A identidade publicada não corresponde à instalação.';
     Exit;
   end;
   ProvisioningStarted := True;

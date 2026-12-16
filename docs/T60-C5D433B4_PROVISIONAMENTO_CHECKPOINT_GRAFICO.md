@@ -6,6 +6,37 @@ inventário autenticado pelo pin existente do Setup. No diretório do host,
 o inventário cobre o executável e `_internal`. Os únicos itens laterais
 admitidos são o próprio manifesto e o diretório regular `integrity` de payloads.
 
+## Âncoras do Setup em HKLM64
+
+O Setup e o desinstalador adquirem primeiro o mutex do ambiente e depois o
+do catálogo do produto. Uma disputa bloqueia a operação. O Setup conserva
+ambos até o início de `ssPostInstall` ou até a saída antecipada. A finalização
+mantém sua própria aquisição do mutex do ambiente.
+
+Depois de persistir `INSTALLING`, o helper abre cada nível de
+`SOFTWARE\Sistema-PDV\Installations\{UUID}` em 64 bits. Cada chave nova nasce
+com descritor protegido em `RegCreateKeyExW`, proprietário Administradores e
+controle total de SYSTEM e Administradores. O catálogo e o UUID também concedem
+`ReadKey` explícito ao SID local dos operadores, sem propagação ao segredo.
+Âncoras compartilhadas compatíveis são reutilizadas sem alterações de ACL.
+A verificação de escrita inclui ACEs somente de herança. Uma colisão no UUID,
+um catálogo parcial ou uma ACL incompatível exigem investigação administrativa.
+
+Somente uma chave individual recém-criada recebe os sete valores da identidade
+e do pin. O helper sincroniza, reabre e confere os valores antes de devolver o
+UUID. A criação é atômica por chave. Uma interrupção pode deixar dados parciais
+e não autoriza reparo automático. O Inno registra apenas a remoção do UUID com
+`dontcreatekey uninsdeletekey`. Chaves compartilhadas e ProgramData permanecem.
+
+Em VM descartável com snapshot limpo, o comando elevado
+`python -B -m tests.test_ancoras_registro_windows --vm-hklm-descartavel`
+exercita as duas ordens em uma árvore de teste exclusiva em HKLM64. O ensaio
+usa o grupo interno Usuários como leitor de teste. A homologação do Setup
+ainda exige o grupo real do PDV, sessão de operador sem elevação, concorrência
+entre processos e desinstalação isolada dos dois ambientes.
+
+## Provisionamento gráfico
+
 A política raiz canônica por ambiente deve ser aprovada independentemente dos
 candidatos gráficos, incorporada ao runtime e abrangida pelo pin aprovado do
 host. Ela contém as três chaves públicas, a geração, o piso e os perfis.

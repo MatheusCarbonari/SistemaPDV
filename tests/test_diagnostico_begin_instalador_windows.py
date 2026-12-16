@@ -23,6 +23,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Exige Windows."
     ("apply", "APPLY_ACL", "ACCESS_DENIED", "00000005"),
     ("state", "WRITE_INSTALLING", "IO", "-"),
     ("verify", "VERIFY_ACL", "UNKNOWN", "-"),
+    ("registry", "REGISTRY_CATALOG", "UNKNOWN", "-"),
     ("uuid", "WRITE_ID", "IO", "-"),
 ])
 def test_begin_limita_diagnostico_e_preserva_saida_de_erro(tmp_path, case, stage, kind, native):
@@ -31,6 +32,8 @@ if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -n
     throw 'O teste exige Windows PowerShell 5.1.'
 }
 $ProductId = 'teste'
+$MutexOwnedByInstaller = $true
+$HostIntegritySha256 = 'a' * 64
 $EnvironmentId = 'teste'
 $ProgramDataRoot = $env:PDV_TEST_ROOT
 $Utf8NoBom = [Text.UTF8Encoding]::new($false)
@@ -46,6 +49,9 @@ function Assert-NewInstallation {
 function Get-OperatorsSid($create) {
     if ($env:PDV_TEST_CASE -eq 'group') { throw [ComponentModel.Win32Exception]::new(32, 'SENSIVEL') }
     return 'dummy'
+}
+function Publish-InstallationAnchors($newId, $operatorsSid) {
+    if ($env:PDV_TEST_CASE -eq 'registry') { throw 'SENSIVEL' }
 }
 function New-Item($ItemType, $Path, $ErrorAction) {
     if ($env:PDV_TEST_CASE -eq 'create') { throw [IO.IOException]::new('SENSIVEL') }
@@ -205,7 +211,7 @@ switch ($Case) {
 }
 """, encoding="utf-8")
     source = SCRIPT_INNO.read_text(encoding="utf-8")
-    capture = source[source.index("function TakeBeginField"):source.index("function AcquireAdministrativeMutex")]
+    capture = source[source.index("function TakeBeginField"):source.index("function AcquireExclusiveMutex")]
     probe = tmp_path / "capture.iss"
     probe.write_text(
         "[Setup]\nAppName=Begin Capture Probe\nAppVersion=1\nDefaultDirName={tmp}\\Unused\n"

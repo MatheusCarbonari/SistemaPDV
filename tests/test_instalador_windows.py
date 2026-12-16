@@ -417,3 +417,123 @@ def test_script_inno_compila_para_os_dois_ambientes(tmp_path) -> None:
         assert resultado.returncode == 0, resultado.stdout + resultado.stderr
 
     validar_saida_instalador(saida)
+
+
+@pytest.mark.parametrize("change", ["implicit", "shared", "writer"])
+def test_build_recusa_registro_fora_da_remocao_individual(tmp_path, change):
+    source = SCRIPT_INNO.read_text(encoding="utf-8")
+    if change == "implicit":
+        source = source.replace("dontcreatekey ", "")
+    elif change == "shared":
+        source = source.replace(r"\{code:GetInstallationId}", "")
+    else:
+        source = source.replace("[Icons]", 'Root: HKLM64; Subkey: "SOFTWARE\\Sistema-PDV"\n[Icons]')
+    bad = tmp_path / "unsafe.iss"
+    bad.write_text(source, encoding="utf-8")
+    dist = _criar_distribuicao_t59(tmp_path / "dist")
+    with pytest.raises(EmpacotamentoInvalidoError, match="incompleto|Registro"):
+        validar_fonte_instalador(dist, bad, HELPER, _pin_host(dist), _pin_lancador(dist))
+
+
+def test_catalogo_serializa_instalacao_e_remocao():
+    code = SCRIPT_INNO.read_text(encoding="utf-8")
+    locks = code.split("function AcquireAdministrativeMutex()", 1)[1].split("function ValidInstallationId", 1)[0]
+    assert locks.index("{#AppMutexName}") < locks.index("{#CatalogMutexName}")
+    assert locks.index("ReleaseExclusiveMutex(CatalogMutex)") < locks.rindex("ReleaseExclusiveMutex(AdministrativeMutex)")
+    assert '#define CatalogMutexName "Global\\Sistema-PDV-" + ProductId + "-InstallationCatalog"' in code
+    setup = code.split("function PrepareToInstall", 1)[1].split("procedure CurStepChanged", 1)[0]
+    assert setup.index("AcquireAdministrativeMutex()") < setup.index("CaptureBegin(")
+    assert setup.index("ValidInstallationId(InstallationId)") < setup.index("ProvisioningStarted := True")
+    uninstall = code.split("function InitializeUninstall", 1)[1]
+    assert uninstall.index("AcquireAdministrativeMutex()") < uninstall.index("'check-running'")
+    assert "ReleaseAdministrativeMutex();" in uninstall.split("procedure DeinitializeUninstall", 1)[1]
+
+
+@pytest.mark.skipif(_localizar_iscc_7() is None, reason="Inno Setup 7 ausente")
+def test_mutex_catalogo_real_exclui_outro_ambiente(tmp_path):
+    from uuid import uuid4
+
+    code = SCRIPT_INNO.read_text(encoding="utf-8")
+    env = "Local\\PDV-env-" + uuid4().hex
+    catalog = "Local\\PDV-cat-" + uuid4().hex
+    definitions = code.split("[Code]", 1)[1].split("function QuoteArgument", 1)[0]
+    locks = code[code.index("function AcquireExclusiveMutex"):code.index("function ValidInstallationId")]
+    source = tmp_path / "lock.iss"
+    source.write_text(
+        "[Setup]\nAppName=PDV Catalog Test\nAppVersion=1\nPrivilegesRequired=lowest\n"
+        "DefaultDirName={tmp}\\Unused\nOutputDir=.\nOutputBaseFilename=mutex-test\nUninstallable=no\n"
+        "[Code]\n" + definitions + locks.replace("{#AppMutexName}", env).replace("{#CatalogMutexName}", catalog)
+        + r"""
+function InitializeSetup(): Boolean;
+var
+  Other: THandle;
+begin
+  Result := False;
+  if not AcquireAdministrativeMutex() then Exit;
+  Other := 0;
+  if AcquireExclusiveMutex('CATALOG_TEST', Other) then Exit;
+  ReleaseAdministrativeMutex();
+  if not AcquireExclusiveMutex('CATALOG_TEST', Other) then Exit;
+  if AcquireAdministrativeMutex() then Exit;
+  if AdministrativeMutex <> 0 then Exit;
+  ReleaseExclusiveMutex(Other);
+  if not AcquireAdministrativeMutex() then Exit;
+  ReleaseAdministrativeMutex();
+  Log('PDV_CATALOG_TEST_OK');
+end;
+""".replace("CATALOG_TEST'", catalog + "'"), encoding="utf-8",
+    )
+    subprocess.run([str(_localizar_iscc_7()), "/Qp", str(source)], timeout=60, check=True)
+    log = tmp_path / "mutex.log"
+    result = subprocess.run([str(tmp_path / "mutex-test.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES",
+                             "/NORESTART", f"/LOG={log}"], timeout=60, check=False)
+    assert result.returncode != 0
+    assert "PDV_CATALOG_TEST_OK" in log.read_text(encoding="utf-8-sig")
+
+
+@pytest.mark.skipif(_localizar_iscc_7() is None, reason="Inno Setup 7 ausente")
+def test_inno_remove_so_uuid_publicado_sem_recriar_chave(tmp_path):
+    import winreg
+    from uuid import uuid4
+
+    # Pacote sem payload, atalhos, entrada de desinstalação do Windows ou acesso a HKLM.
+    root = "PDV-Test-" + uuid4().hex
+    first, second, missing = (str(uuid4()) for _ in range(3))
+    app = tmp_path / "empty"
+    registry = SCRIPT_INNO.read_text(encoding="utf-8").split("[Registry]")[1].split("[Icons]")[0].strip()
+    registry = registry.replace("HKLM64", "HKCU64").replace("Sistema-PDV", root)
+    source = tmp_path / "remove.iss"
+    source.write_text(
+        f"[Setup]\nAppName={root}\nAppVersion=1\nAppId={root}\nDefaultDirName={app}\n"
+        "PrivilegesRequired=lowest\nCreateUninstallRegKey=no\nUninstallable=yes\n"
+        "OutputDir=.\nOutputBaseFilename=remove-test\n[Registry]\n"
+        + registry.replace("{code:GetInstallationId}", first) + "\n"
+        + registry.replace("{code:GetInstallationId}", missing) + "\n", encoding="utf-8",
+    )
+    subprocess.run([str(_localizar_iscc_7()), "/Qp", str(source)], timeout=60, check=True)
+    args = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+    with (
+        winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Software", 0, winreg.KEY_ALL_ACCESS | winreg.KEY_WOW64_64KEY) as sw,
+        winreg.CreateKeyEx(sw, root, 0, winreg.KEY_ALL_ACCESS) as base,
+    ):
+        try:
+            with winreg.CreateKeyEx(base, "Installations", 0, winreg.KEY_ALL_ACCESS) as catalog:
+                try:
+                    for identity in (first, second):
+                        with winreg.CreateKey(catalog, identity) as key:
+                            winreg.SetValueEx(key, "InstallationId", 0, winreg.REG_SZ, identity)
+                    subprocess.run([str(tmp_path / "remove-test.exe"), *args], timeout=60, check=True)
+                    assert winreg.QueryInfoKey(catalog)[0] == 2
+                    subprocess.run([str(app / "unins000.exe"), *args], timeout=60, check=True)
+                    assert winreg.QueryInfoKey(catalog)[0] == 1
+                    with winreg.OpenKey(catalog, second) as key:
+                        assert winreg.QueryValueEx(key, "InstallationId")[0] == second
+                finally:
+                    for identity in (first, second, missing):
+                        try:
+                            winreg.DeleteKey(catalog, identity)
+                        except FileNotFoundError:
+                            pass
+            winreg.DeleteKey(base, "Installations")
+        finally:
+            winreg.DeleteKey(sw, root)

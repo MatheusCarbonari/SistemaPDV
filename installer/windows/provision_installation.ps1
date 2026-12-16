@@ -90,51 +90,185 @@ function Get-RegistryText($key, [string]$name) {
     return $value
 }
 
+function Initialize-RegistryAnchorApi {
+    if ("SistemaPdv.RegistryAnchor" -as [type]) { return }
+    Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+
+namespace SistemaPdv {
+    public static class RegistryAnchor {
+        [StructLayout(LayoutKind.Sequential)]
+        struct SecurityAttributes {
+            public int Length;
+            public IntPtr Descriptor;
+            public int Inherit;
+        }
+
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern int RegCreateKeyExW(SafeRegistryHandle parent, string name, int reserved,
+            string cls, int options, int access, ref SecurityAttributes security,
+            out SafeRegistryHandle key, out int disposition);
+
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern int RegOpenKeyExW(SafeRegistryHandle parent, string name, int options,
+            int access, out SafeRegistryHandle key);
+
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern int RegQueryValueExW(SafeRegistryHandle key, string name, IntPtr reserved,
+            out int type, IntPtr data, ref int size);
+
+        static void CheckName(string name) {
+            if (String.IsNullOrEmpty(name) || name.IndexOfAny(new char[]{'\\','/','\0'}) >= 0)
+                throw new ArgumentException();
+        }
+
+        public static RegistryKey Open(RegistryKey parent, string name) {
+            CheckName(name);
+            SafeRegistryHandle handle;
+            // REG_OPTION_OPEN_LINK, KEY_READ | KEY_WOW64_64KEY
+            int rc = RegOpenKeyExW(parent.Handle, name, 8, 0x20119, out handle);
+            if (rc == 2) return null;
+            if (rc != 0) throw new Win32Exception(rc);
+            try {
+                int type, size = 0;
+                rc = RegQueryValueExW(handle, "SymbolicLinkValue", IntPtr.Zero, out type, IntPtr.Zero, ref size);
+                if (rc != 2) throw new InvalidOperationException();
+                return RegistryKey.FromHandle(handle, RegistryView.Registry64);
+            } catch { handle.Dispose(); throw; }
+        }
+
+        public static RegistryKey Create(RegistryKey parent, string name, byte[] descriptor,
+                                         bool leaf, out bool created) {
+            CheckName(name);
+            GCHandle pin = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+            try {
+                var sa = new SecurityAttributes {
+                    Length = Marshal.SizeOf(typeof(SecurityAttributes)),
+                    Descriptor = pin.AddrOfPinnedObject()
+                };
+                SafeRegistryHandle handle;
+                int disposition;
+                int rc = RegCreateKeyExW(parent.Handle, name, 0, null, 0,
+                    0x20119 | (leaf ? 2 : 4), ref sa, out handle, out disposition);
+                if (rc != 0) throw new Win32Exception(rc);
+                created = disposition == 1;
+                if (!created) {
+                    handle.Dispose();
+                    if (disposition != 2 || leaf) throw new InvalidOperationException();
+                    return Open(parent, name);
+                }
+                return RegistryKey.FromHandle(handle, RegistryView.Registry64);
+            } finally { pin.Free(); }
+        }
+    }
+}
+"@
+}
+
+function New-RegistryAnchorSecurity($operatorsSid) {
+    $acl = [Security.AccessControl.RegistrySecurity]::new()
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new("S-1-5-32-544"))
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in "S-1-5-18", "S-1-5-32-544") {
+        $acl.AddAccessRule([Security.AccessControl.RegistryAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($sid), "FullControl", "Allow"))
+    }
+    if ($null -ne $operatorsSid) {
+        $acl.AddAccessRule([Security.AccessControl.RegistryAccessRule]::new($operatorsSid, "ReadKey", "Allow"))
+    }
+    return $acl
+}
+
+function Assert-RegistryAnchorContract($key, $operatorsSid, [bool]$created) {
+    if ($null -eq $key) { throw "Missing registry anchor." }
+    $acl = $key.GetAccessControl()
+    Assert-HostRegistryAcl $acl
+    $read = [int][Security.AccessControl.RegistryRights]::ReadKey
+    $readers = @("S-1-1-0", "S-1-5-11")
+    if ($null -ne $operatorsSid) { $readers += $operatorsSid.Value }
+    $granted = 0
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $sid = $rule.IdentityReference.Value
+        $rights = [int]$rule.RegistryRights
+        # Same write policy as the host, including inherit-only grants.
+        if ($rule.AccessControlType -eq "Allow" -and $sid -notin @("S-1-5-18", "S-1-5-32-544") -and
+            ($rights -band 0x500D0026) -ne 0) { throw "Unsafe registry grant." }
+        if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
+        if ($null -ne $operatorsSid -and $rule.AccessControlType -eq "Deny" -and ($rights -band $read)) {
+            throw "Registry read denied."
+        }
+        if ($sid -in $readers -and $rule.AccessControlType -eq "Allow") { $granted = $granted -bor $rights }
+    }
+    if ($null -ne $operatorsSid -and ($granted -band $read) -ne $read) { throw "Registry read unavailable." }
+    if ($created) {
+        $expected = New-RegistryAnchorSecurity $operatorsSid
+        if (-not $acl.AreAccessRulesProtected -or
+            $acl.GetSecurityDescriptorSddlForm("Owner,Access") -cne $expected.GetSecurityDescriptorSddlForm("Owner,Access")) {
+            throw "New registry security diverged."
+        }
+    }
+}
+
+function Open-RegistryAnchor($parent, $name, $operatorsSid, [bool]$create, [bool]$leaf) {
+    $key = [SistemaPdv.RegistryAnchor]::Open($parent, $name)
+    $created = $false
+    try {
+        if ($null -ne $key -and $create -and $leaf) { throw "Installation ID collision." }
+        if ($null -eq $key) {
+            if (-not $create) { return $null }
+            $security = New-RegistryAnchorSecurity $operatorsSid
+            $key = [SistemaPdv.RegistryAnchor]::Create(
+                $parent, $name, $security.GetSecurityDescriptorBinaryForm(), $leaf, [ref]$created)
+        }
+        Assert-RegistryAnchorContract $key $operatorsSid $created
+        return $key
+    }
+    catch {
+        if ($null -ne $key) { $key.Dispose() }
+        throw
+    }
+}
+
+function Publish-InstallationRegistryIdentity($catalog, $newId, $operatorsSid) {
+    if ($HostIntegritySha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+        [guid]::ParseExact($newId, "D").ToString("D") -cne $newId) { throw "Invalid identity." }
+    $values = [ordered]@{
+        ProductId = $ProductId
+        Environment = $Environment
+        EnvironmentId = $EnvironmentId
+        InstallationId = $newId
+        InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
+        ExecutablePath = [IO.Path]::GetFullPath($ExecutablePath)
+        HostIntegritySha256 = $HostIntegritySha256
+    }
+    $key = Open-RegistryAnchor $catalog $newId $operatorsSid $true $true
+    try {
+        foreach ($item in $values.GetEnumerator()) {
+            $key.SetValue($item.Key, $item.Value, [Microsoft.Win32.RegistryValueKind]::String)
+        }
+        $key.Flush()
+    } finally { $key.Dispose() }
+    $check = [SistemaPdv.RegistryAnchor]::Open($catalog, $newId)
+    try {
+        Assert-RegistryAnchorContract $check $operatorsSid $true
+        foreach ($item in $values.GetEnumerator()) {
+            if ((Get-RegistryText $check $item.Key) -cne $item.Value -or
+                $check.GetValueKind($item.Key) -ne "String") { throw "Registry readback failed." }
+        }
+    } finally { if ($null -ne $check) { $check.Dispose() } }
+}
+
 function Assert-NoExistingRegistry {
+    Initialize-RegistryAnchorApi
     $hklm = Open-LocalMachine64 $false
     try {
-        $base = $hklm.OpenSubKey($RegistryBase, $false)
-        if ($null -ne $base) {
-            try {
-                foreach ($name in $base.GetSubKeyNames()) {
-                    $key = $base.OpenSubKey($name, $false)
-                    try {
-                        $product = Get-RegistryText $key "ProductId"
-                        $environmentFound = Get-RegistryText $key "Environment"
-                        $environmentIdFound = Get-RegistryText $key "EnvironmentId"
-                        $installationFound = Get-RegistryText $key "InstallationId"
-                        $null = Get-RegistryText $key "InstallRoot"
-                        $null = Get-RegistryText $key "ExecutablePath"
-                        $expectedOther = if ($environmentFound -eq "PRODUCAO") {
-                            $ProductionId
-                        }
-                        elseif ($environmentFound -eq "HOMOLOGACAO") {
-                            $HomologationId
-                        }
-                        else {
-                            throw "Existe um registro administrativo de ambiente desconhecido."
-                        }
-                        if (
-                            $product -ne $ProductId -or
-                            $environmentIdFound -ne $expectedOther -or
-                            ([guid]::ParseExact($installationFound, "D").ToString("D") -ne
-                                $installationFound)
-                        ) {
-                            throw "Existe um registro administrativo divergente."
-                        }
-                        if ($environmentFound -eq $Environment) {
-                            throw "Já existe uma instalação registrada para este ambiente."
-                        }
-                    }
-                    finally {
-                        if ($null -ne $key) { $key.Dispose() }
-                    }
-                }
-            }
-            finally {
-                $base.Dispose()
-            }
-        }
+        $software = $hklm.OpenSubKey("SOFTWARE", $false)
+        try { Invoke-InstallationCatalog $software $null $null }
+        finally { $software.Dispose() }
 
         $uninstallPath = (
             "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" +
@@ -149,6 +283,76 @@ function Assert-NoExistingRegistry {
     finally {
         $hklm.Dispose()
     }
+}
+
+function Invoke-InstallationCatalog($software, $newId, $operatorsSid) {
+    $create = $null -ne $newId
+    $productKey = Open-RegistryAnchor $software "Sistema-PDV" $null $create $false
+    if ($null -eq $productKey) { if ($create) { throw "Product missing." }; return }
+    try {
+        $base = Open-RegistryAnchor $productKey "Installations" $operatorsSid $create $false
+        if ($null -eq $base) { if ($create) { throw "Catalog missing." }; return }
+        try {
+            $seenOther = $false
+            foreach ($name in $base.GetSubKeyNames()) {
+                $key = Open-RegistryAnchor $base $name $null $false $true
+                try {
+                    $product = Get-RegistryText $key "ProductId"
+                    $environmentFound = Get-RegistryText $key "Environment"
+                    $environmentIdFound = Get-RegistryText $key "EnvironmentId"
+                    $installationFound = Get-RegistryText $key "InstallationId"
+                    $null = Get-RegistryText $key "InstallRoot"
+                    $null = Get-RegistryText $key "ExecutablePath"
+                    $expectedOther = if ($environmentFound -eq "PRODUCAO") {
+                        $ProductionId
+                    }
+                    elseif ($environmentFound -eq "HOMOLOGACAO") {
+                        $HomologationId
+                    }
+                    else {
+                        throw "Existe um registro administrativo de ambiente desconhecido."
+                    }
+                    if (
+                        $name -cne $installationFound -or
+                        $key.GetValueKind("HostIntegritySha256") -ne "String" -or
+                        (Get-RegistryText $key "HostIntegritySha256") -cnotmatch '\A[0-9a-f]{64}\z' -or
+                        $product -ne $ProductId -or
+                        $environmentIdFound -ne $expectedOther -or
+                        ([guid]::ParseExact($installationFound, "D").ToString("D") -ne
+                            $installationFound)
+                    ) {
+                        throw "Existe um registro administrativo divergente."
+                    }
+                    if ($environmentFound -eq $Environment -or $seenOther) {
+                        throw "Já existe uma instalação registrada para este ambiente."
+                    }
+                }
+                finally {
+                    if ($null -ne $key) { $key.Dispose() }
+                }
+                $seenOther = $true
+            }
+            if ($create) {
+                $script:BeginStage = "REGISTRY_IDENTITY"
+                Publish-InstallationRegistryIdentity $base $newId $operatorsSid
+                $base.Flush()
+                $productKey.Flush()
+            }
+        } finally { $base.Dispose() }
+    } finally { $productKey.Dispose() }
+}
+
+function Publish-InstallationAnchors($newId, $operatorsSid) {
+    # Retain the named object even if Setup exits during the publication.
+    $guard = [Threading.Mutex]::OpenExisting("Global\Sistema-PDV-$ProductId-InstallationCatalog")
+    try {
+        $hklm = Open-LocalMachine64 $true
+        try {
+            $software = $hklm.OpenSubKey("SOFTWARE", $false)
+            try { Invoke-InstallationCatalog $software $newId $operatorsSid }
+            finally { $software.Dispose() }
+        } finally { $hklm.Dispose() }
+    } finally { $guard.Dispose() }
 }
 
 function Assert-NoProcessRunning {
@@ -1015,6 +1219,9 @@ function New-MaintenanceDocument([string]$installation, [string]$status) {
 
 function Start-Provisioning {
     $script:BeginStage = "PREFLIGHT"
+    if (-not $MutexOwnedByInstaller -or $HostIntegritySha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw "Missing installer contract."
+    }
     Assert-NewInstallation
     if (-not $InstallationIdFile) {
         throw "O instalador não informou o arquivo de retorno da identidade."
@@ -1066,6 +1273,8 @@ function Start-Provisioning {
     Assert-DirectoryContract $administrative $operatorsSid "ReadAndExecute" $false
     Assert-DirectoryContract $manifests $operatorsSid "ReadAndExecute" $false
     Assert-DirectoryContract $maintenance $operatorsSid "ReadAndExecute" $false
+    $script:BeginStage = "REGISTRY_CATALOG"
+    Publish-InstallationAnchors $newId $operatorsSid
     $script:BeginStage = "WRITE_ID"
     [IO.File]::WriteAllText($InstallationIdFile, $newId, $Utf8NoBom)
 }

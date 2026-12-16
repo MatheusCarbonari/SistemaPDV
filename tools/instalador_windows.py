@@ -87,7 +87,9 @@ def validar_fonte_instalador(
         "AppMutex={#AppMutexName}",
         "CloseApplications=no",
         "Root: HKLM64",
-        "uninsdeletekey",
+        "dontcreatekey uninsdeletekey",
+        'AcquireExclusiveMutex(\'{#CatalogMutexName}\', CatalogMutex)',
+        "ValidInstallationId(InstallationId)",
         "InitializeUninstall",
         "PrepareToInstall",
         "CurStepChanged",
@@ -107,6 +109,11 @@ def validar_fonte_instalador(
     exigidos_helper = (
         '"preflight", "begin", "finalize", "check-running", "check-host", "provision-diagnostic"',
         "RegistryView]::Registry64",
+        "RegCreateKeyExW(",
+        "Open-RegistryAnchor",
+        "Assert-RegistryAnchorContract",
+        "Publish-InstallationRegistryIdentity",
+        '$acl.SetAccessRuleProtection($true, $false)',
         'New-MaintenanceDocument $newId "INSTALLING"',
         'New-MaintenanceDocument $InstallationId "IDLE"',
         "Assert-DirectoryContract",
@@ -124,9 +131,17 @@ def validar_fonte_instalador(
         raise EmpacotamentoInvalidoError(
             "O contrato do instalador está incompleto: " + ", ".join(ausentes)
         )
+    registro = texto_inno.partition("[Registry]")[2].partition("[Icons]")[0].strip()
+    esperado = (
+        r'Root: HKLM64; Subkey: "SOFTWARE\Sistema-PDV\Installations\{code:GetInstallationId}"; '
+        "Flags: dontcreatekey uninsdeletekey"
+    )
+    if texto_inno.casefold().count("[registry]") != 1 or registro != esperado:
+        raise EmpacotamentoInvalidoError("Registro reservado à remoção individual sem criação implícita.")
     marcos_helper = (
         'New-MaintenanceDocument $newId "INSTALLING"',
         "foreach ($directoryContract",
+        "Publish-InstallationAnchors $newId $operatorsSid",
         "[IO.File]::WriteAllText($InstallationIdFile, $newId",
         'New-MaintenanceDocument $InstallationId "IDLE"',
     )
